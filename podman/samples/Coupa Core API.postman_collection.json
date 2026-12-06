@@ -1,0 +1,929 @@
+{
+  "info": {
+    "_postman_id": "6f7c1d7e-0c0a-4c55-9c2b-c0a9a0000001",
+    "name": "Coupa Core API",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "description": "Starter collection for the Coupa Core REST API. Pick a Coupa environment, fill in coupa_base_url / coupa_client_id / coupa_client_secret / coupa_scope, then Send any request. OAuth tokens are fetched and cached automatically."
+  },
+  "auth": {
+    "type": "oauth2",
+    "oauth2": [
+      {
+        "key": "accessTokenUrl",
+        "value": "{{coupa_base_url}}/oauth2/token",
+        "type": "string"
+      },
+      {
+        "key": "clientId",
+        "value": "{{coupa_client_id}}",
+        "type": "string"
+      },
+      {
+        "key": "clientSecret",
+        "value": "{{coupa_client_secret}}",
+        "type": "string"
+      },
+      {
+        "key": "scope",
+        "value": "{{coupa_scope}}",
+        "type": "string"
+      },
+      {
+        "key": "grant_type",
+        "value": "client_credentials",
+        "type": "string"
+      },
+      {
+        "key": "client_authentication",
+        "value": "body",
+        "type": "string"
+      },
+      {
+        "key": "addTokenTo",
+        "value": "header",
+        "type": "string"
+      },
+      {
+        "key": "headerPrefix",
+        "value": "Bearer",
+        "type": "string"
+      },
+      {
+        "key": "tokenName",
+        "value": "Coupa",
+        "type": "string"
+      }
+    ]
+  },
+  "event": [
+    {
+      "listen": "test",
+      "script": {
+        "type": "text/x-python",
+        "exec": [
+          "# Runs after every request in this collection",
+          "pm.test(\"Status code is 2xx\", 200 <= pm.response.code < 300)",
+          "if pm.response.code == 401:",
+          "    print(\"401 from Coupa: check client credentials and that the OAuth client has the needed scopes\")"
+        ]
+      }
+    }
+  ],
+  "variable": [
+    {
+      "key": "page_limit",
+      "value": "50"
+    },
+    {
+      "key": "max_pages",
+      "value": "10"
+    }
+  ],
+  "item": [
+    {
+      "name": "Auth",
+      "item": [
+        {
+          "name": "Get OAuth Token (debug)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "urlencoded",
+              "urlencoded": [
+                {
+                  "key": "client_id",
+                  "value": "{{coupa_client_id}}"
+                },
+                {
+                  "key": "client_secret",
+                  "value": "{{coupa_client_secret}}"
+                },
+                {
+                  "key": "grant_type",
+                  "value": "client_credentials"
+                },
+                {
+                  "key": "scope",
+                  "value": "{{coupa_scope}}"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{coupa_base_url}}/oauth2/token",
+              "host": [
+                "{{coupa_base_url}}"
+              ],
+              "path": [
+                "oauth2",
+                "token"
+              ]
+            },
+            "description": "Not needed for normal use (the collection fetches tokens automatically). Use it to troubleshoot client id / secret / scope problems."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/x-python",
+                "exec": [
+                  "pm.test(\"Token issued\", pm.response.code == 200)",
+                  "if pm.response.code == 200:",
+                  "    body = pm.response.json()",
+                  "    pm.environment.set(\"coupa_access_token\", body[\"access_token\"])",
+                  "    print(\"Token expires in\", body.get(\"expires_in\"), \"seconds; scopes:\", body.get(\"scope\"))"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Invoices",
+      "item": [
+        {
+          "name": "List Invoices",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{coupa_base_url}}/api/invoices?limit={{page_limit}}&offset=0&order_by=id&dir=desc",
+              "host": [
+                "{{coupa_base_url}}"
+              ],
+              "path": [
+                "api",
+                "invoices"
+              ],
+              "query": [
+                {
+                  "key": "status",
+                  "value": "approved",
+                  "disabled": true
+                },
+                {
+                  "key": "exported",
+                  "value": "false",
+                  "disabled": true
+                },
+                {
+                  "key": "limit",
+                  "value": "{{page_limit}}",
+                  "description": "Coupa returns at most 50 records per call"
+                },
+                {
+                  "key": "offset",
+                  "value": "0"
+                },
+                {
+                  "key": "order_by",
+                  "value": "id"
+                },
+                {
+                  "key": "dir",
+                  "value": "desc"
+                },
+                {
+                  "key": "return_object",
+                  "value": "shallow",
+                  "disabled": true,
+                  "description": "limited | shallow | none"
+                },
+                {
+                  "key": "updated_at[gt]",
+                  "value": "{{since}}",
+                  "disabled": true,
+                  "description": "only records changed after {{since}}"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/x-python",
+                "exec": [
+                  "rows = pm.response.json() if pm.response.code == 200 else []",
+                  "pm.test(\"Returned a list\", isinstance(rows, list))",
+                  "print(f\"{len(rows)} record(s) returned\")",
+                  "if rows:",
+                  "    pm.environment.set(\"invoice_id\", rows[0][\"id\"])",
+                  "    print(\"Saved invoice_id =\", rows[0][\"id\"])"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get Invoice",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{coupa_base_url}}/api/invoices/{{invoice_id}}",
+              "host": [
+                "{{coupa_base_url}}"
+              ],
+              "path": [
+                "api",
+                "invoices",
+                "{{invoice_id}}"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/x-python",
+                "exec": [
+                  "pm.test(\"Invoice found\", pm.response.code == 200)"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Mark Invoice Exported",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{coupa_base_url}}/api/invoices/{{invoice_id}}",
+              "host": [
+                "{{coupa_base_url}}"
+              ],
+              "path": [
+                "api",
+                "invoices",
+                "{{invoice_id}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"exported\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/x-python",
+                "exec": [
+                  "pm.test(\"Updated\", pm.response.code == 200)",
+                  "if pm.response.code == 200:",
+                  "    pm.test(\"exported flag set\", pm.response.json().get(\"exported\") is True)"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Purchase Orders",
+      "item": [
+        {
+          "name": "List Purchase Orders",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{coupa_base_url}}/api/purchase_orders?limit={{page_limit}}&offset=0&order_by=id&dir=desc",
+              "host": [
+                "{{coupa_base_url}}"
+              ],
+              "path": [
+                "api",
+                "purchase_orders"
+              ],
+              "query": [
+                {
+                  "key": "status",
+                  "value": "issued",
+                  "disabled": true
+                },
+                {
+                  "key": "exported",
+                  "value": "false",
+                  "disabled": true
+                },
+                {
+                  "key": "limit",
+                  "value": "{{page_limit}}",
+                  "description": "Coupa returns at most 50 records per call"
+                },
+                {
+                  "key": "offset",
+                  "value": "0"
+                },
+                {
+                  "key": "order_by",
+                  "value": "id"
+                },
+                {
+                  "key": "dir",
+                  "value": "desc"
+                },
+                {
+                  "key": "return_object",
+                  "value": "shallow",
+                  "disabled": true,
+                  "description": "limited | shallow | none"
+                },
+                {
+                  "key": "updated_at[gt]",
+                  "value": "{{since}}",
+                  "disabled": true,
+                  "description": "only records changed after {{since}}"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/x-python",
+                "exec": [
+                  "rows = pm.response.json() if pm.response.code == 200 else []",
+                  "pm.test(\"Returned a list\", isinstance(rows, list))",
+                  "print(f\"{len(rows)} record(s) returned\")",
+                  "if rows:",
+                  "    pm.environment.set(\"po_id\", rows[0][\"id\"])",
+                  "    print(\"Saved po_id =\", rows[0][\"id\"])"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get Purchase Order",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{coupa_base_url}}/api/purchase_orders/{{po_id}}",
+              "host": [
+                "{{coupa_base_url}}"
+              ],
+              "path": [
+                "api",
+                "purchase_orders",
+                "{{po_id}}"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/x-python",
+                "exec": [
+                  "pm.test(\"PO found\", pm.response.code == 200)"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Mark PO Exported",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{coupa_base_url}}/api/purchase_orders/{{po_id}}",
+              "host": [
+                "{{coupa_base_url}}"
+              ],
+              "path": [
+                "api",
+                "purchase_orders",
+                "{{po_id}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"exported\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/x-python",
+                "exec": [
+                  "pm.test(\"Updated\", pm.response.code == 200)"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Suppliers",
+      "item": [
+        {
+          "name": "List Suppliers",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{coupa_base_url}}/api/suppliers?limit={{page_limit}}&offset=0&order_by=id&dir=desc",
+              "host": [
+                "{{coupa_base_url}}"
+              ],
+              "path": [
+                "api",
+                "suppliers"
+              ],
+              "query": [
+                {
+                  "key": "status",
+                  "value": "active",
+                  "disabled": true
+                },
+                {
+                  "key": "fields",
+                  "value": "[\"id\",\"name\",\"number\",\"status\"]",
+                  "disabled": true,
+                  "description": "Coupa field filter: return only these fields"
+                },
+                {
+                  "key": "limit",
+                  "value": "{{page_limit}}",
+                  "description": "Coupa returns at most 50 records per call"
+                },
+                {
+                  "key": "offset",
+                  "value": "0"
+                },
+                {
+                  "key": "order_by",
+                  "value": "id"
+                },
+                {
+                  "key": "dir",
+                  "value": "desc"
+                },
+                {
+                  "key": "return_object",
+                  "value": "shallow",
+                  "disabled": true,
+                  "description": "limited | shallow | none"
+                },
+                {
+                  "key": "updated_at[gt]",
+                  "value": "{{since}}",
+                  "disabled": true,
+                  "description": "only records changed after {{since}}"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/x-python",
+                "exec": [
+                  "rows = pm.response.json() if pm.response.code == 200 else []",
+                  "pm.test(\"Returned a list\", isinstance(rows, list))",
+                  "print(f\"{len(rows)} record(s) returned\")",
+                  "if rows:",
+                  "    pm.environment.set(\"supplier_id\", rows[0][\"id\"])",
+                  "    print(\"Saved supplier_id =\", rows[0][\"id\"])"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get Supplier",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{coupa_base_url}}/api/suppliers/{{supplier_id}}",
+              "host": [
+                "{{coupa_base_url}}"
+              ],
+              "path": [
+                "api",
+                "suppliers",
+                "{{supplier_id}}"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/x-python",
+                "exec": [
+                  "pm.test(\"Supplier found\", pm.response.code == 200)"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Create Supplier",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{coupa_base_url}}/api/suppliers",
+              "host": [
+                "{{coupa_base_url}}"
+              ],
+              "path": [
+                "api",
+                "suppliers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Podman Test Supplier {{$timestamp}}\",\n  \"number\": \"POD-{{$timestamp}}\",\n  \"status\": \"draft\",\n  \"po-method\": \"prompt\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/x-python",
+                "exec": [
+                  "pm.test(\"Created\", pm.response.code in (200, 201))",
+                  "if pm.response.code in (200, 201):",
+                  "    pm.environment.set(\"supplier_id\", pm.response.json()[\"id\"])"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Users",
+      "item": [
+        {
+          "name": "List Active Users",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{coupa_base_url}}/api/users?active=true&limit={{page_limit}}&offset=0&order_by=id&dir=desc",
+              "host": [
+                "{{coupa_base_url}}"
+              ],
+              "path": [
+                "api",
+                "users"
+              ],
+              "query": [
+                {
+                  "key": "active",
+                  "value": "true"
+                },
+                {
+                  "key": "login",
+                  "value": "",
+                  "disabled": true
+                },
+                {
+                  "key": "limit",
+                  "value": "{{page_limit}}",
+                  "description": "Coupa returns at most 50 records per call"
+                },
+                {
+                  "key": "offset",
+                  "value": "0"
+                },
+                {
+                  "key": "order_by",
+                  "value": "id"
+                },
+                {
+                  "key": "dir",
+                  "value": "desc"
+                },
+                {
+                  "key": "return_object",
+                  "value": "shallow",
+                  "disabled": true,
+                  "description": "limited | shallow | none"
+                },
+                {
+                  "key": "updated_at[gt]",
+                  "value": "{{since}}",
+                  "disabled": true,
+                  "description": "only records changed after {{since}}"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/x-python",
+                "exec": [
+                  "rows = pm.response.json() if pm.response.code == 200 else []",
+                  "pm.test(\"Returned a list\", isinstance(rows, list))",
+                  "print(f\"{len(rows)} record(s) returned\")",
+                  "if rows:",
+                  "    pm.environment.set(\"user_id\", rows[0][\"id\"])",
+                  "    print(\"Saved user_id =\", rows[0][\"id\"])"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get User",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{coupa_base_url}}/api/users/{{user_id}}",
+              "host": [
+                "{{coupa_base_url}}"
+              ],
+              "path": [
+                "api",
+                "users",
+                "{{user_id}}"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/x-python",
+                "exec": [
+                  "pm.test(\"User found\", pm.response.code == 200)"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Requisitions",
+      "item": [
+        {
+          "name": "List Requisitions",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{coupa_base_url}}/api/requisitions?limit={{page_limit}}&offset=0&order_by=id&dir=desc",
+              "host": [
+                "{{coupa_base_url}}"
+              ],
+              "path": [
+                "api",
+                "requisitions"
+              ],
+              "query": [
+                {
+                  "key": "status",
+                  "value": "pending_approval",
+                  "disabled": true
+                },
+                {
+                  "key": "limit",
+                  "value": "{{page_limit}}",
+                  "description": "Coupa returns at most 50 records per call"
+                },
+                {
+                  "key": "offset",
+                  "value": "0"
+                },
+                {
+                  "key": "order_by",
+                  "value": "id"
+                },
+                {
+                  "key": "dir",
+                  "value": "desc"
+                },
+                {
+                  "key": "return_object",
+                  "value": "shallow",
+                  "disabled": true,
+                  "description": "limited | shallow | none"
+                },
+                {
+                  "key": "updated_at[gt]",
+                  "value": "{{since}}",
+                  "disabled": true,
+                  "description": "only records changed after {{since}}"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/x-python",
+                "exec": [
+                  "rows = pm.response.json() if pm.response.code == 200 else []",
+                  "pm.test(\"Returned a list\", isinstance(rows, list))",
+                  "print(f\"{len(rows)} record(s) returned\")",
+                  "if rows:",
+                  "    pm.environment.set(\"requisition_id\", rows[0][\"id\"])",
+                  "    print(\"Saved requisition_id =\", rows[0][\"id\"])"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Runner: Paginate Invoices",
+      "item": [
+        {
+          "name": "Page Through Invoices",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{coupa_base_url}}/api/invoices?limit={{page_limit}}&offset={{page_offset}}&order_by=id&return_object=limited",
+              "host": [
+                "{{coupa_base_url}}"
+              ],
+              "path": [
+                "api",
+                "invoices"
+              ],
+              "query": [
+                {
+                  "key": "limit",
+                  "value": "{{page_limit}}"
+                },
+                {
+                  "key": "offset",
+                  "value": "{{page_offset}}"
+                },
+                {
+                  "key": "order_by",
+                  "value": "id"
+                },
+                {
+                  "key": "return_object",
+                  "value": "limited"
+                }
+              ]
+            },
+            "description": "Run this folder in the Runner: it re-queues itself with setNextRequest until a short page comes back (or max_pages)."
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/x-python",
+                "exec": [
+                  "if not pm.environment.get(\"page_offset\"):",
+                  "    pm.environment.set(\"page_offset\", \"0\")",
+                  "    pm.environment.set(\"page_count\", \"0\")"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/x-python",
+                "exec": [
+                  "rows = pm.response.json() if pm.response.code == 200 else []",
+                  "offset = int(pm.environment.get(\"page_offset\") or 0)",
+                  "page = int(pm.environment.get(\"page_count\") or 0) + 1",
+                  "limit = int(pm.variables.get(\"page_limit\") or 50)",
+                  "max_pages = int(pm.variables.get(\"max_pages\") or 10)",
+                  "pm.test(f\"Page {page} returned a list\", isinstance(rows, list))",
+                  "print(f\"Page {page}: {len(rows)} invoice(s) at offset {offset}\")",
+                  "",
+                  "if len(rows) == limit and page < max_pages:",
+                  "    pm.environment.set(\"page_offset\", str(offset + limit))",
+                  "    pm.environment.set(\"page_count\", str(page))",
+                  "    pm.execution.setNextRequest(\"Page Through Invoices\")   # loop in the Runner",
+                  "else:",
+                  "    pm.environment.set(\"page_offset\", \"\")",
+                  "    pm.environment.set(\"page_count\", \"\")",
+                  "    print(\"Paging finished\")"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
