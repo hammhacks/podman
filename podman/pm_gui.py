@@ -1,6 +1,7 @@
 """Podman desktop GUI (Tkinter, standard library only)."""
 from __future__ import annotations
 
+import bisect
 import copy
 import json
 import os
@@ -477,7 +478,8 @@ AUTH_DEFAULTS = {"apikey": {"in": "header"},
                             "headerPrefix": "Bearer", "addTokenTo": "header"}}
 AUTH_HELP = {
     "oauth2": "Tokens are fetched automatically before each request and cached until they expire. "
-              "Coupa: Access Token URL = {{coupa_base_url}}/oauth2/token, client authentication = body. "
+              "Coupa: Access Token URL = {{token_url}}, client authentication = body. (The Coupa starter "
+              "uses Bearer {{access_token}} instead; Podman refreshes it from token_url automatically.) "
               "Keep Client ID / Secret as {{variables}} that point to protected environment values - anything "
               "typed here directly is stored in the collection as plain text.",
     "apikey": "Legacy Coupa API keys: Key = X-COUPA-API-KEY, Add to = header.",
@@ -640,9 +642,15 @@ class ResponseView(ttk.Frame):
         fe.pack(side="right", padx=4)
         fe.bind("<Return>", lambda e: self.find_next())
         ttk.Label(bar, text="Find").pack(side="right")
+        self.collapse_btn = ttk.Button(bar, text="Collapse All", command=lambda: self.fold_all(True))
+        self.collapse_btn.pack(side="right", padx=(0, 8))
+        self.expand_btn = ttk.Button(bar, text="Expand All", command=lambda: self.fold_all(False))
+        self.expand_btn.pack(side="right", padx=4)
         self.pretty_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(bar, text="Pretty", variable=self.pretty_var, command=self._render_body).pack(
-            side="right", padx=8)
+        ttk.Radiobutton(bar, text="Raw", value=False, variable=self.pretty_var,
+                        command=self._render_body).pack(side="right", padx=(2, 8))
+        ttk.Radiobutton(bar, text="Pretty", value=True, variable=self.pretty_var,
+                        command=self._render_body).pack(side="right", padx=(8, 2))
         # left side packed last so it is the part that shrinks on narrow windows
         ttk.Label(bar, text="Response", style="Heading.TLabel").pack(side="left")
         self.status_lbl = tk.Label(bar, text="", font=("Segoe UI Semibold", 9), padx=8)
@@ -674,11 +682,24 @@ class ResponseView(ttk.Frame):
         f, self.con_txt = make_text(self.nb, readonly=True, wrap="word")
         self.nb.add(f, text="Console")
         self._hits, self._hit_i, self._last_find = [], -1, ""
+        self._plain, self._folds, self._collapsed, self._fold_at, self._opens = "", [], [], {}, []
+        t = self.body_txt
+        t.tag_configure("hide", elide=True)
+        t.tag_bind("foldmark", "<Button-1>", self._on_fold_click)
+        t.tag_bind("foldmark", "<Enter>", lambda e: t.configure(cursor="hand2"))
+        t.tag_bind("foldmark", "<Leave>", lambda e: t.configure(cursor="xterm"))
+        t.bind("<<Copy>>", self._copy_selection)
+        self._fold_buttons()
         themed(self._recolor)
 
     def _recolor(self):
         self.body_txt.tag_configure("hit", background=P["hit"], foreground=P["hit_fg"])
         self.body_txt.tag_configure("cur", background=P["hit_cur"], foreground=P["hit_fg"])
+        self.body_txt.tag_configure("gutter", foreground=P["fg_subtle"])
+        self.body_txt.tag_configure("foldmark", foreground=P["accent"])
+        self.body_txt.tag_configure("summary", foreground=P["fg_subtle"])
+        self.body_txt.tag_raise("foldmark", "gutter")
+        self.body_txt.tag_raise("hide")
         self.test_tree.tag_configure("pass", foreground=P["ok"])
         self.test_tree.tag_configure("fail", foreground=P["err"])
         self._paint_badge()
@@ -751,14 +772,130 @@ class ResponseView(ttk.Frame):
         res = self.result
         if not res:
             return
+        self._hits, self._hit_i, self._last_find = [], -1, ""
+        self._plain, self._folds = "", []
         if res.response is None:
             set_text(self.body_txt, res.error or ("Request skipped" if res.skipped else ""))
+            self._fold_buttons()
             return
-        text = core.pretty_body(res.response) if self.pretty_var.get() else res.response.text
+        if self.pretty_var.get():
+            text, kind = core.pretty_body_kind(res.response)
+        else:
+            text, kind = res.response.text, None
         if len(text) > 4_000_000:
             text = text[:4_000_000] + "\n\n… truncated in viewer (use Save Body… for the full response)"
-        set_text(self.body_txt, text)
-        self._hits, self._hit_i, self._last_find = [], -1, ""
+        self._plain = text
+        folds = core.fold_regions(text, kind)
+        if 0 < len(folds) <= self.MAX_FOLDS:
+            self._render_folded(text, folds)
+        else:
+            set_text(self.body_txt, text)
+            if folds and self.app:
+                self.app.status(f"Response has {len(folds):,} blocks; folding is off for bodies this large")
+        self._fold_buttons()
+
+    # ---- folding: each line gets a 2-character gutter. A foldable line's gutter holds both arrows,
+    # "▾▸", and one of them is always hidden. Collapsing hides the block's lines and shows a summary
+    # (e.g. "… 3 items ],") at the end of the opening line. Everything is done with one elided tag.
+    MAX_FOLDS = 50_000
+
+    def _render_folded(self, text, folds):
+        t = self.body_txt
+        self._folds = folds
+        self._collapsed = [False] * len(folds)
+        self._fold_at = {f[0]: k for k, f in enumerate(folds)}
+        self._opens = [f[0] for f in folds]
+        args = []
+        for i, line in enumerate(text.split("\n")):
+            nl = "\n" if i else ""
+            k = self._fold_at.get(i)
+            if k is None:
+                args += [nl, (), "  ", ("gutter",), line, ()]
+            else:
+                args += [nl, (), "▾", ("gutter", "foldmark"), "▸", ("gutter", "foldmark"), " ", ("gutter",),
+                         line, (), " " + folds[k][2], ("summary",)]
+        t.delete("1.0", "end")
+        t.insert("1.0", *args)
+        t.edit_reset()
+        self._apply_hide(range(len(folds)))
+
+    def _apply_hide(self, ks):
+        rng = []
+        for k in ks:
+            o, c, summ, _ = self._folds[k]
+            L = o + 1
+            if self._collapsed[k]:
+                rng += [f"{L}.0", f"{L}.1", f"{L}.end", f"{c + 1}.end"]
+            else:
+                rng += [f"{L}.1", f"{L}.2", f"{L}.end - {len(summ) + 1}c", f"{L}.end"]
+        if rng:
+            self.body_txt.tag_add("hide", *rng)
+
+    def _inside(self, k):
+        """Indexes of fold k and every fold nested in it."""
+        o, c = self._folds[k][0], self._folds[k][1]
+        return range(k, bisect.bisect_right(self._opens, c))
+
+    def toggle_fold(self, k, collapse=None):
+        self._collapsed[k] = (not self._collapsed[k]) if collapse is None else collapse
+        o, c = self._folds[k][0], self._folds[k][1]
+        self.body_txt.tag_remove("hide", f"{o + 1}.0", f"{c + 1}.end")
+        # re-hide: this block and its children per their state, plus any collapsed block around it
+        outer = [j for j in range(k) if self._collapsed[j] and self._folds[j][1] >= c]
+        self._apply_hide(list(self._inside(k)) + outer)
+
+    def fold_all(self, collapse):
+        """Collapse every block except the outermost one (so a list shows one line per item), or expand all."""
+        if not self._folds:
+            return
+        self._collapsed = [collapse and f[3] > 0 for f in self._folds]
+        self.body_txt.tag_remove("hide", "1.0", "end")
+        self._apply_hide(range(len(self._folds)))
+
+    def _on_fold_click(self, e):
+        line = int(self.body_txt.index(f"@{e.x},{e.y}").split(".")[0]) - 1
+        k = self._fold_at.get(line)
+        if k is not None:
+            self.toggle_fold(k)
+        return "break"
+
+    def _reveal(self, index):
+        """Expand any collapsed blocks that hide this text index (outermost first)."""
+        line = int(index.split(".")[0]) - 1
+        for k in range(bisect.bisect_left(self._opens, line)):
+            o, c = self._folds[k][0], self._folds[k][1]
+            if self._collapsed[k] and o < line <= c:
+                self.toggle_fold(k, False)
+
+    def _fold_buttons(self):
+        st = "normal" if self._folds else "disabled"
+        self.expand_btn.configure(state=st)
+        self.collapse_btn.configure(state=st)
+
+    def _clean_text(self, a, b):
+        """Text between two indexes without the fold gutter and summaries; collapsed lines are included."""
+        t = self.body_txt
+        if not self._folds:
+            return t.get(a, b)
+        skip = {"gutter", "summary"}
+        active = set(t.tag_names(a)) & skip
+        out = []
+        for key, val, _ in t.dump(a, b, text=True, tag=True):
+            if key == "tagon" and val in skip:
+                active.add(val)
+            elif key == "tagoff":
+                active.discard(val)
+            elif key == "text" and not active:
+                out.append(val)
+        return "".join(out)
+
+    def _copy_selection(self, e=None):
+        t = self.body_txt
+        if not self._folds or not t.tag_ranges("sel"):
+            return None
+        self.clipboard_clear()
+        self.clipboard_append(self._clean_text("sel.first", "sel.last"))
+        return "break"
 
     def find_next(self):
         q = self.find_var.get()
@@ -769,13 +906,16 @@ class ResponseView(ttk.Frame):
             t.tag_remove("hit", "1.0", "end")
             self._hits, start = [], "1.0"
             while True:
-                pos = t.search(q, start, stopindex="end", nocase=True)
+                # elide=True also searches inside collapsed blocks; the hit's blocks are expanded below
+                pos = t.search(q, start, stopindex="end", nocase=True, elide=True)
                 if not pos:
                     break
                 end = f"{pos}+{len(q)}c"
+                start = end
+                if {"gutter", "summary"} & set(t.tag_names(pos)):
+                    continue
                 t.tag_add("hit", pos, end)
                 self._hits.append((pos, end))
-                start = end
             self._hit_i, self._last_find = -1, q
             if self.app:
                 self.app.status(f"{len(self._hits)} match(es) for '{q}'")
@@ -784,13 +924,15 @@ class ResponseView(ttk.Frame):
         self._hit_i = (self._hit_i + 1) % len(self._hits)
         t.tag_remove("cur", "1.0", "end")
         a, b = self._hits[self._hit_i]
+        if self._folds:
+            self._reveal(a)
         t.tag_add("cur", a, b)
         t.see(a)
 
     def copy_body(self):
         if self.result and self.result.response is not None:
             self.clipboard_clear()
-            self.clipboard_append(get_text(self.body_txt))
+            self.clipboard_append(self._plain or get_text(self.body_txt))
             if self.app:
                 self.app.status("Response body copied to clipboard")
 
@@ -907,9 +1049,10 @@ class RequestEditor(ttk.Frame):
             if self.raw_lang.get() == "json":
                 set_text(self.raw_txt, json.dumps(json.loads(s), indent=2, ensure_ascii=False))
             elif self.raw_lang.get() == "xml":
-                from xml.dom import minidom
-                out = minidom.parseString(s.encode()).toprettyxml(indent="  ")
-                set_text(self.raw_txt, "\n".join(x for x in out.splitlines() if x.strip()))
+                out = core.pretty_xml(s.strip())
+                if not s.lstrip().startswith("<?xml"):          # don't add a declaration that wasn't there
+                    out = out.split("\n", 1)[1] if out.startswith("<?xml") and "\n" in out else out
+                set_text(self.raw_txt, out)
         except Exception as e:
             messagebox.showwarning("Beautify", f"Body is not valid {self.raw_lang.get().upper()}:\n{e}\n\n"
                                    "(Tip: {{variables}} outside of quotes make JSON invalid.)", parent=self)
@@ -1041,7 +1184,7 @@ class RequestEditor(ttk.Frame):
         js = core.js_scripts(item)
         if js:
             self.js_lbl.configure(text=f"⚠ {len(js)} Postman JavaScript script(s) imported - kept in the file, "
-                                       "not executed.")
+                                       "not executed (pm.request.headers.add lines are applied).")
             self.js_btn.pack(side="left", padx=6)
         else:
             self.js_lbl.configure(text="Scripts are Python. Use the `pm` object (pm.environment, pm.response, pm.test…).")
@@ -1921,7 +2064,7 @@ class App:
         self.verify_var = tk.BooleanVar(value=self.ws.settings.get("verify_ssl", True))
         st.add_checkbutton(label="Verify SSL certificates", variable=self.verify_var, command=self._settings_changed)
         st.add_command(label="Request timeout…", command=self._set_timeout)
-        st.add_command(label="Clear cached OAuth tokens", command=lambda: (core.clear_token_cache(),
+        st.add_command(label="Clear cached OAuth tokens", command=lambda: (self._clear_tokens(),
                                                                          self.status("OAuth token cache cleared")))
         st.add_separator()
         tm = tk.Menu(st, tearoff=0)
@@ -2385,7 +2528,7 @@ class App:
         name = simpledialog.askstring("New request", "Request name:", parent=self.root)
         if not name:
             return
-        it = core.new_request(name, "GET", "{{coupa_base_url}}/api/" if "Coupa" in coll["info"]["name"] else "")
+        it = core.new_request(name, "GET", "{{URL}}/" if "Coupa" in coll["info"]["name"] else "")
         if "Coupa" in coll["info"]["name"]:
             it["request"]["header"] = [{"key": "Accept", "value": "application/json"}]
         parent["item"].append(it)
@@ -2659,8 +2802,17 @@ class App:
             self.refresh_tree()
             self.refresh_env_combo()
             messagebox.showinfo("Coupa", "Added the 'Coupa Core API' collection and the Coupa Sandbox / Production "
-                                         "environments.\n\nOpen Environments (Ctrl+E) and fill in coupa_base_url, "
-                                         "coupa_client_id, coupa_client_secret and coupa_scope.")
+                                         "environments.\n\nOpen Environments (Ctrl+E) and fill in URL, token_url, "
+                                         "client_id, client_secret and scope.")
+
+    def _clear_tokens(self):
+        """Forget cached tokens, including Coupa-style access_token / token_life_time in environments."""
+        core.clear_token_cache()
+        for e in self.ws.environments:
+            for v in e.get("values") or []:
+                if v.get("key") == "token_life_time":
+                    v["value"] = ""
+        self.save_workspace()
 
     def runner_windows(self):
         return [w for w in self.root.winfo_children() if isinstance(w, RunnerWindow)]

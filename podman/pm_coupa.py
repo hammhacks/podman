@@ -1,10 +1,13 @@
 """Coupa Core API starter collection + environments for Podman.
 
-Coupa authenticates with OAuth 2.0 client credentials:
-    POST {{coupa_base_url}}/oauth2/token   (client_id, client_secret, grant_type, scope in the form body)
-and every API call sends  Authorization: Bearer <token>  and  Accept: application/json.
-The collection-level auth below does that automatically for every request (tokens are cached
-until they expire), so individual requests just "inherit auth from parent".
+The environments use the same variables as Coupa's own Postman collection:
+    URL              https://<instance>.coupahost.com/api
+    token_url        https://<instance>.coupahost.com/oauth2/token
+    client_id, client_secret, scope     from Setup > OAuth2/OpenID Connect Clients
+    access_token, token_life_time       filled in by Podman (token expiry is epoch milliseconds)
+Every request inherits "Bearer {{access_token}}" from the collection. Before sending, Podman fetches
+a new token from token_url (client credentials, in the form body) when access_token is missing or
+about to expire, just like the pre-request script in Coupa's Postman collection.
 """
 from pm_core import COLLECTION_SCHEMA, new_environment, new_id, url_to_obj
 
@@ -28,7 +31,7 @@ def _q(key, value, disabled=False, description=""):
 def _req(name, method, path, query=None, body=None, tests=None, pre=None, auth=None, description=""):
     q = query or []
     enabled = [x for x in q if not x.get("disabled")]
-    raw = "{{coupa_base_url}}" + path
+    raw = "{{URL}}" + path
     if enabled:
         raw += "?" + "&".join(f"{x['key']}={x['value']}" for x in enabled)
     req = {"method": method, "header": [dict(h) for h in (JSON_BODY_HEADERS if body else JSON_HEADERS)],
@@ -73,39 +76,29 @@ if rows:
 
 
 def build_coupa_collection() -> dict:
-    oauth = {"type": "oauth2", "oauth2": [
-        {"key": "accessTokenUrl", "value": "{{coupa_base_url}}/oauth2/token", "type": "string"},
-        {"key": "clientId", "value": "{{coupa_client_id}}", "type": "string"},
-        {"key": "clientSecret", "value": "{{coupa_client_secret}}", "type": "string"},
-        {"key": "scope", "value": "{{coupa_scope}}", "type": "string"},
-        {"key": "grant_type", "value": "client_credentials", "type": "string"},
-        {"key": "client_authentication", "value": "body", "type": "string"},
-        {"key": "addTokenTo", "value": "header", "type": "string"},
-        {"key": "headerPrefix", "value": "Bearer", "type": "string"},
-        {"key": "tokenName", "value": "Coupa", "type": "string"},
-    ]}
+    bearer = {"type": "bearer", "bearer": [{"key": "token", "value": "{{access_token}}", "type": "string"}]}
 
     token_req = {
-        "name": "Get OAuth Token (debug)",
+        "name": "Get Access Token (debug)",
         "request": {
             "method": "POST",
             "header": [{"key": "Accept", "value": "application/json"}],
             "auth": {"type": "noauth"},
             "body": {"mode": "urlencoded", "urlencoded": [
-                {"key": "client_id", "value": "{{coupa_client_id}}"},
-                {"key": "client_secret", "value": "{{coupa_client_secret}}"},
+                {"key": "client_id", "value": "{{client_id}}"},
+                {"key": "client_secret", "value": "{{client_secret}}"},
                 {"key": "grant_type", "value": "client_credentials"},
-                {"key": "scope", "value": "{{coupa_scope}}"},
+                {"key": "scope", "value": "{{scope}}"},
             ]},
-            "url": url_to_obj("{{coupa_base_url}}/oauth2/token"),
-            "description": "Not needed for normal use (the collection fetches tokens automatically). "
-                           "Use it to troubleshoot client id / secret / scope problems.",
+            "url": url_to_obj("{{token_url}}"),
+            "description": "Not needed for normal use: Podman fills in access_token and token_life_time "
+                           "automatically before any request that uses {{access_token}}. Use this to "
+                           "troubleshoot client_id / client_secret / scope problems.",
         },
         "event": [{"listen": "test", "script": {"type": "text/x-python", "exec": [
             'pm.test("Token issued", pm.response.code == 200)',
             'if pm.response.code == 200:',
             '    body = pm.response.json()',
-            '    pm.environment.set("coupa_access_token", body["access_token"])',
             '    print("Token expires in", body.get("expires_in"), "seconds; scopes:", body.get("scope"))',
         ]}}],
     }
@@ -137,38 +130,38 @@ else:
     items = [
         {"name": "Auth", "item": [token_req]},
         {"name": "Invoices", "item": [
-            _req("List Invoices", "GET", "/api/invoices",
+            _req("List Invoices", "GET", "/invoices",
                  _list_params([_q("status", "approved", disabled=True),
                                _q("exported", "false", disabled=True)]),
                  tests=_capture_first_id("invoice_id")),
-            _req("Get Invoice", "GET", "/api/invoices/{{invoice_id}}",
+            _req("Get Invoice", "GET", "/invoices/{{invoice_id}}",
                  tests='pm.test("Invoice found", pm.response.code == 200)'),
-            _req("Mark Invoice Exported", "PUT", "/api/invoices/{{invoice_id}}",
+            _req("Mark Invoice Exported", "PUT", "/invoices/{{invoice_id}}",
                  body='{\n  "exported": true\n}',
                  tests='pm.test("Updated", pm.response.code == 200)\n'
                        'if pm.response.code == 200:\n'
                        '    pm.test("exported flag set", pm.response.json().get("exported") is True)'),
         ]},
         {"name": "Purchase Orders", "item": [
-            _req("List Purchase Orders", "GET", "/api/purchase_orders",
+            _req("List Purchase Orders", "GET", "/purchase_orders",
                  _list_params([_q("status", "issued", disabled=True),
                                _q("exported", "false", disabled=True)]),
                  tests=_capture_first_id("po_id")),
-            _req("Get Purchase Order", "GET", "/api/purchase_orders/{{po_id}}",
+            _req("Get Purchase Order", "GET", "/purchase_orders/{{po_id}}",
                  tests='pm.test("PO found", pm.response.code == 200)'),
-            _req("Mark PO Exported", "PUT", "/api/purchase_orders/{{po_id}}",
+            _req("Mark PO Exported", "PUT", "/purchase_orders/{{po_id}}",
                  body='{\n  "exported": true\n}',
                  tests='pm.test("Updated", pm.response.code == 200)'),
         ]},
         {"name": "Suppliers", "item": [
-            _req("List Suppliers", "GET", "/api/suppliers",
+            _req("List Suppliers", "GET", "/suppliers",
                  _list_params([_q("status", "active", disabled=True),
                                _q("fields", '["id","name","number","status"]', disabled=True,
                                   description="Coupa field filter: return only these fields")]),
                  tests=_capture_first_id("supplier_id")),
-            _req("Get Supplier", "GET", "/api/suppliers/{{supplier_id}}",
+            _req("Get Supplier", "GET", "/suppliers/{{supplier_id}}",
                  tests='pm.test("Supplier found", pm.response.code == 200)'),
-            _req("Create Supplier", "POST", "/api/suppliers",
+            _req("Create Supplier", "POST", "/suppliers",
                  body='{\n  "name": "Podman Test Supplier {{$timestamp}}",\n  "number": "POD-{{$timestamp}}",\n'
                       '  "status": "draft",\n  "po-method": "prompt"\n}',
                  tests='pm.test("Created", pm.response.code in (200, 201))\n'
@@ -176,19 +169,19 @@ else:
                        '    pm.environment.set("supplier_id", pm.response.json()["id"])'),
         ]},
         {"name": "Users", "item": [
-            _req("List Active Users", "GET", "/api/users",
+            _req("List Active Users", "GET", "/users",
                  _list_params([_q("active", "true"), _q("login", "", disabled=True)]),
                  tests=_capture_first_id("user_id")),
-            _req("Get User", "GET", "/api/users/{{user_id}}",
+            _req("Get User", "GET", "/users/{{user_id}}",
                  tests='pm.test("User found", pm.response.code == 200)'),
         ]},
         {"name": "Requisitions", "item": [
-            _req("List Requisitions", "GET", "/api/requisitions",
+            _req("List Requisitions", "GET", "/requisitions",
                  _list_params([_q("status", "pending_approval", disabled=True)]),
                  tests=_capture_first_id("requisition_id")),
         ]},
         {"name": "Runner: Paginate Invoices", "item": [
-            _req("Page Through Invoices", "GET", "/api/invoices",
+            _req("Page Through Invoices", "GET", "/invoices",
                  [_q("limit", "{{page_limit}}"), _q("offset", "{{page_offset}}"), _q("order_by", "id"),
                   _q("return_object", "limited")],
                  pre=paging_pre, tests=paging_tests,
@@ -201,9 +194,9 @@ else:
         "info": {"_postman_id": "6f7c1d7e-0c0a-4c55-9c2b-c0a9a0000001", "name": "Coupa Core API",
                  "schema": COLLECTION_SCHEMA,
                  "description": "Starter collection for the Coupa Core REST API. Pick a Coupa environment, "
-                                "fill in coupa_base_url / coupa_client_id / coupa_client_secret / coupa_scope, "
-                                "then Send any request. OAuth tokens are fetched and cached automatically."},
-        "auth": oauth,
+                                "fill in URL / token_url / client_id / client_secret / scope, then Send any "
+                                "request. access_token and token_life_time are filled in automatically."},
+        "auth": bearer,
         "event": [{"listen": "test", "script": {"type": "text/x-python", "exec": [
             "# Runs after every request in this collection",
             'pm.test("Status code is 2xx", 200 <= pm.response.code < 300)',
@@ -218,10 +211,13 @@ else:
 def build_coupa_environments() -> list:
     def env(name, base, env_id):
         e = new_environment(name, [
-            {"key": "coupa_base_url", "value": base, "type": "default", "enabled": True},
-            {"key": "coupa_client_id", "value": "", "type": "secret", "enabled": True},
-            {"key": "coupa_client_secret", "value": "", "type": "secret", "enabled": True},
-            {"key": "coupa_scope", "value": DEFAULT_SCOPES, "type": "default", "enabled": True},
+            {"key": "URL", "value": base + "/api", "type": "default", "enabled": True},
+            {"key": "token_url", "value": base + "/oauth2/token", "type": "default", "enabled": True},
+            {"key": "client_id", "value": "", "type": "secret", "enabled": True},
+            {"key": "client_secret", "value": "", "type": "secret", "enabled": True},
+            {"key": "scope", "value": DEFAULT_SCOPES, "type": "default", "enabled": True},
+            {"key": "access_token", "value": "", "type": "secret", "enabled": True},
+            {"key": "token_life_time", "value": "", "type": "default", "enabled": True},
             {"key": "since", "value": "2026-01-01T00:00:00Z", "type": "default", "enabled": True},
             {"key": "invoice_id", "value": "", "type": "default", "enabled": True},
             {"key": "po_id", "value": "", "type": "default", "enabled": True},

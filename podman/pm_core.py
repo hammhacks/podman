@@ -205,6 +205,51 @@ def js_scripts(node: dict) -> list:
     return out
 
 
+# Postman JavaScript isn't executed, but one very common pattern is applied natively: pre-request
+# scripts that add headers, as Coupa's Postman collection does for every request:
+#     pm.request.headers.add({ key: 'ACCEPT', value: pm.variables.get("ACCEPT")})
+_JS_HEADER_RE = re.compile(
+    r"""pm\.request\.headers\.(?:add|upsert)\(\s*\{\s*key\s*:\s*(['"`])(?P<key>[^'"`]+)\1\s*,\s*"""
+    r"""value\s*:\s*(?P<val>.+?)\s*\}\s*\)""")
+_JS_VAR_RE = re.compile(r"""^pm\.(?:variables|environment|collectionVariables|globals|iterationData)"""
+                        r"""\.get\(\s*(['"`])(?P<name>[^'"`]+)\1\s*\)$""")
+_JS_STR_RE = re.compile(r"""^(['"`])(?P<s>[^'"`]*)\1$""")
+
+
+def js_header_adds(node: dict) -> list:
+    """[(header, value_template)] from pm.request.headers.add/upsert lines in a node's JavaScript
+    pre-request scripts. Values become {{var}} templates; anything more complex is skipped."""
+    out = []
+    for listen, src in js_scripts(node):
+        if listen != "prerequest":
+            continue
+        for line in src.split("\n"):
+            code = line.split("//", 1)[0]
+            m = _JS_HEADER_RE.search(code)
+            if not m:
+                continue
+            val = m.group("val").strip()
+            v = _JS_VAR_RE.match(val)
+            s = _JS_STR_RE.match(val)
+            if v:
+                out.append((m.group("key").strip(), "{{" + v.group("name") + "}}"))
+            elif s:
+                out.append((m.group("key").strip(), s.group("s")))
+    return out
+
+
+def script_headers(item, parents, collection) -> list:
+    """Headers added by Postman JavaScript at collection -> folder -> request level. A header set at
+    an inner level replaces one from an outer level (case-insensitive). [(key, template, where)]"""
+    found = {}
+    levels = [(collection or {}, "collection")] + [(p, f"folder '{p.get('name')}'") for p in parents]
+    levels.append((item, "request"))
+    for node, where in levels:
+        for k, v in js_header_adds(node):
+            found[k.lower()] = (k, v, where)
+    return list(found.values())
+
+
 def strip_python_scripts(obj):
     """Deep copy without Python events (for handing a collection back to Postman)."""
     obj = copy.deepcopy(obj)
@@ -494,7 +539,8 @@ SECRET_MASK = "••••••••"
 # data (and the DPAPI entropy is needed to decrypt it), so they must stay as they are.
 PROTECTED_KEY = "pythonman_protected"      # base64 DPAPI blob of {"v": value, "hosts": [...]}
 HOSTS_KEY = "pythonman_hosts"              # display copy of the bound hosts (not trusted)
-SENSITIVE_KEY_RE = re.compile(r"(client_?id|client_?secret|secret|password|passwd|api_?key)$", re.I)
+SENSITIVE_KEY_RE = re.compile(r"(client_?id|client_?secret|secret|password|passwd|api_?key|access_?token)$",
+                              re.I)
 _ENTROPY = b"Pythonman protected variable v1"
 
 
@@ -617,11 +663,11 @@ def set_secret(values: list, key: str, value: str, hosts) -> dict:
 
 
 def default_secret_hosts(values) -> list:
-    """Hosts of *base_url / *_host variables, used as the default binding for new secrets."""
+    """Hosts of URL / token_url / *base_url / *_host variables: the default binding for new secrets."""
     hosts = []
     for e in values or []:
         k = to_str(e.get("key")).lower()
-        if k.endswith("base_url") or k.endswith("_host") or k == "host":
+        if k in ("url", "token_url") or k.endswith("base_url") or k.endswith("_host") or k == "host":
             v = to_str(e.get("value")).strip()
             if v and "{{" not in v:
                 hosts.extend(normalize_hosts([v]))
@@ -894,6 +940,96 @@ def fetch_oauth2_token(p: dict, verify_ssl=True, timeout=30.0, force=False, log=
     if log:
         log(f"[auth] Token received, expires in {int(exp - time.time())}s")
     return tok, exp
+
+
+# ---- Coupa-style environment tokens -------------------------------------------------------------
+# Coupa's Postman collection keeps the token in the environment: URL, token_url, client_id,
+# client_secret, scope, access_token and token_life_time. Requests send "Bearer {{access_token}}".
+# Postman refreshes it with a JavaScript pre-request script; Podman does the same natively.
+ENV_TOKEN_KEYS = ("token_url", "client_id", "client_secret")
+COUPA_TOKEN_RENEW_S = 20 * 60 * 60
+_ACCESS_TOKEN_RE = re.compile(r"\{\{\s*access_token\s*\}\}")
+
+
+def _env_entry(values, key):
+    for e in values or []:
+        if isinstance(e, dict) and e.get("key") == key and is_on(e):
+            return e
+    return None
+
+
+def env_token_capable(environment) -> bool:
+    vals = (environment or {}).get("values") or []
+    return all(_env_entry(vals, k) is not None for k in ENV_TOKEN_KEYS)
+
+
+def parse_token_life_time(value):
+    """Expiry (epoch seconds) from a token_life_time value, or None if unknown.
+    Podman writes epoch milliseconds; epoch seconds and ISO-8601 times are accepted too."""
+    s = to_str(value).strip()
+    if not s:
+        return None
+    try:
+        n = float(s)
+        if n > 1e11:
+            return n / 1000.0
+        if n > 1e9:
+            return n
+        return None                  # a bare duration: no start time, so treat as unknown
+    except ValueError:
+        pass
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def uses_access_token(item, parents, collection) -> bool:
+    r = item.get("request") or {}
+    auth, _ = effective_auth(item, parents, collection)
+    blob = json.dumps([r.get("url"), r.get("header"), r.get("body"), auth], default=str)
+    return bool(_ACCESS_TOKEN_RE.search(blob))
+
+
+def ensure_env_token(ctx, force=False) -> bool:
+    """Make sure the environment's access_token is present and not about to expire, fetching a new
+    one from token_url if needed. Stores access_token (encrypted, bound to the token_url/URL hosts)
+    and token_life_time (expiry, epoch ms). Returns True if a new token was fetched."""
+    env = ctx.environment
+    if not env_token_capable(env):
+        return False
+    vals = env["values"]
+    tok_e = _env_entry(vals, "access_token")
+    have = tok_e is not None and (tok_e.get(PROTECTED_KEY) or to_str(tok_e.get("value")))
+    exp = parse_token_life_time((_env_entry(vals, "token_life_time") or {}).get("value"))
+    if have and exp and exp > time.time() + 60 and not force:
+        return False
+    scope = ctx.scope(real=True)
+    p = {"accessTokenUrl": resolve(to_str(_env_entry(vals, "token_url").get("value")), scope).strip(),
+         "clientId": resolve("{{client_id}}", scope), "clientSecret": resolve("{{client_secret}}", scope),
+         # Coupa's script turns commas into spaces: "core.invoice.read,core.user.read" works too
+         "scope": " ".join(resolve(to_str((_env_entry(vals, "scope") or {}).get("value")), scope)
+                           .replace(",", " ").split()),
+         "grant_type": "client_credentials", "client_authentication": "body"}
+    if not p["accessTokenUrl"]:
+        raise AuthError("token_url is empty - set it in the environment (e.g. https://<instance>/oauth2/token).")
+    if isinstance(scope, SecretScope):
+        scope.guard(p["accessTokenUrl"], "OAuth token request")
+    tok, exp = fetch_oauth2_token(p, ctx.settings.get("verify_ssl", True), ctx.settings.get("timeout", 30),
+                                  force=force, log=ctx.log)
+    hosts = normalize_hosts([p["accessTokenUrl"]] + default_secret_hosts(vals))
+    try:
+        set_secret(vals, "access_token", tok, hosts)
+    except SecretError:                       # no DPAPI (not Windows): keep it as a plain secret
+        e = _env_entry(vals, "access_token") or {"key": "access_token", "enabled": True}
+        if e not in vals:
+            vals.append(e)
+        e.update(value=tok, type="secret")
+    # like Coupa's Postman script: renew after 20 hours (tokens last 24), stored as epoch milliseconds
+    life = min(exp, time.time() + COUPA_TOKEN_RENEW_S)
+    VarStore(vals).set("token_life_time", str(int(life * 1000)))
+    ctx.log(f"[auth] Saved access_token and token_life_time to environment '{env.get('name')}'")
+    return True
 
 
 def resolved_auth_params(auth, scope) -> dict:
@@ -1252,6 +1388,9 @@ class Result:
 
 def prepare_request(item, parents, ctx: RunContext) -> dict:
     r = item.get("request") or {}
+    if (not ctx.settings.get("_no_token_fetch") and env_token_capable(ctx.environment)
+            and uses_access_token(item, parents, ctx.collection)):
+        ensure_env_token(ctx)                   # Coupa-style {{access_token}} kept fresh automatically
     scope = ctx.scope(real=True)
     method = (r.get("method") or "GET").upper()
     url, empty_pv = apply_path_vars(url_raw(r.get("url")), r.get("url"))
@@ -1267,6 +1406,18 @@ def prepare_request(item, parents, ctx: RunContext) -> dict:
     for h in r.get("header") or []:
         if is_on(h) and h.get("key"):
             headers.append((resolve(to_str(h["key"]), scope), resolve(to_str(h.get("value")), scope)))
+    body_mode = (r.get("body") or {}).get("mode")
+    for k, tmpl, where in script_headers(item, parents, ctx.collection):
+        if HeaderList(headers).has(k):
+            continue                            # the request's own header wins
+        if k.lower() == "content-type" and body_mode != "raw":
+            continue                            # no body, or Podman sets the form/multipart type itself
+        val = resolve(tmpl, scope)
+        if unresolved(val):
+            ctx.log(f"[js] Skipped header {k}: {tmpl} isn't defined (from the {where} Postman script)")
+            continue
+        headers.append((k, val))
+        ctx.log(f"[js] Added header {k}: {val}  (from the {where} Postman script)")
     headers.extend(ctx.extra_headers)
     data, ctype, body_text = build_body(r.get("body"), scope)
     hl = HeaderList(headers)
@@ -1622,6 +1773,99 @@ def export_bundle(ws, path):
 
 
 # --------------------------------------------------------------------------- workspace persistence
+_COUPA_RENAMES = {"coupa_client_id": "client_id", "coupa_client_secret": "client_secret",
+                  "coupa_scope": "scope", "coupa_access_token": "access_token"}
+
+
+def _migrate_coupa_collection(coll) -> tuple:
+    """Rewrite {{coupa_*}} references to the Coupa Postman names. Returns (changed, still_uses_base_url)."""
+    text = json.dumps(coll, ensure_ascii=False)
+    if "coupa_" not in text:
+        return False, False
+    new = (text.replace("{{coupa_base_url}}/api", "{{URL}}")
+               .replace("{{coupa_base_url}}/oauth2/token", "{{token_url}}"))
+    for old, nm in _COUPA_RENAMES.items():
+        new = new.replace("{{" + old + "}}", "{{" + nm + "}}")
+    new = new.replace("coupa_base_url / coupa_client_id / coupa_client_secret / coupa_scope",
+                      "URL / token_url / client_id / client_secret / scope")     # starter description
+    if new == text:
+        return False, "{{coupa_base_url}}" in text
+    coll.clear()
+    coll.update(json.loads(new))
+
+    def walk(node):
+        for ev in node.get("event") or []:       # the old debug request saved coupa_access_token itself
+            ex = (ev.get("script") or {}).get("exec")
+            if isinstance(ex, list):
+                ev["script"]["exec"] = [ln for ln in ex if 'pm.environment.set("coupa_access_token"' not in ln]
+        r = node.get("request")
+        if isinstance(r, dict) and isinstance(r.get("url"), dict):
+            u = r["url"]                         # rebuild host/path from the rewritten raw URL
+            r["url"] = url_to_obj(url_raw(u), u.get("query"), u.get("variable"))
+        for ch in node.get("item") or []:
+            walk(ch)
+    walk(coll)
+    new = json.dumps(coll, ensure_ascii=False)
+    a = coll.get("auth") or {}
+    if a.get("type") == "oauth2" and auth_params(a).get("accessTokenUrl") == "{{token_url}}":
+        coll["auth"] = {"type": "bearer", "bearer": [{"key": "token", "value": "{{access_token}}",
+                                                      "type": "string"}]}
+    return True, "{{coupa_base_url}}" in new
+
+
+def _migrate_coupa_env(env, keep_base_url) -> bool:
+    vals = env.get("values") or []
+    if not any(isinstance(v, dict) and v.get("key") == "coupa_base_url" for v in vals):
+        return False
+    have = {v.get("key") for v in vals if isinstance(v, dict)}
+    out = []
+    for v in vals:
+        k = v.get("key") if isinstance(v, dict) else None
+        if k == "coupa_base_url":
+            base = to_str(v.get("value")).strip().rstrip("/")
+            if "URL" not in have:
+                url = base if (not base or "{{" in base or base.endswith("/api")) else base + "/api"
+                out.append({"key": "URL", "value": url, "type": "default", "enabled": is_on(v)})
+            if "token_url" not in have:
+                root = base[:-4] if base.endswith("/api") else base
+                out.append({"key": "token_url", "value": root + "/oauth2/token" if root else "",
+                            "type": "default", "enabled": True})
+            if keep_base_url:
+                out.append(v)
+        elif k in _COUPA_RENAMES and _COUPA_RENAMES[k] not in have:
+            v = dict(v, key=_COUPA_RENAMES[k])
+            if k == "coupa_access_token":        # tokens are re-fetched; don't carry an old one over
+                v.pop(PROTECTED_KEY, None)
+                v.pop(HOSTS_KEY, None)
+                v.update(value="", type="secret")
+            out.append(v)
+        elif k in _COUPA_RENAMES:
+            continue                              # the new name already exists: drop the old duplicate
+        else:
+            out.append(v)
+    keys = {v.get("key") for v in out if isinstance(v, dict)}
+    if "access_token" not in keys:
+        out.append({"key": "access_token", "value": "", "type": "secret", "enabled": True})
+    if "token_life_time" not in keys:
+        out.append({"key": "token_life_time", "value": "", "type": "default", "enabled": True})
+    env["values"] = out
+    return True
+
+
+def migrate_coupa_format(ws) -> bool:
+    """Workspaces made before Podman switched to Coupa's Postman variable names (URL, token_url,
+    client_id, client_secret, scope, access_token, token_life_time). Protected values keep working:
+    the encrypted data doesn't depend on the variable's name."""
+    changed, keep_base = False, False
+    for c in ws.collections:
+        ch, keep = _migrate_coupa_collection(c)
+        changed |= ch
+        keep_base |= keep
+    for e in ws.environments:
+        changed |= _migrate_coupa_env(e, keep_base)
+    return changed
+
+
 class Workspace:
     def __init__(self, path=WORKSPACE_FILE):
         self.path = path
@@ -1648,7 +1892,13 @@ class Workspace:
         self.globals = d.get("globals", [])
         self.active_env_id = d.get("active_env_id")
         self.settings.update(d.get("settings", {}))
-        if self.protect_all():
+        changed = False
+        if migrate_coupa_format(self):      # old coupa_* names -> Coupa Postman names (backup first)
+            backup = os.path.join(os.path.dirname(self.path), "workspace.before-coupa-format.json")
+            if not os.path.exists(backup):
+                shutil.copyfile(self.path, backup)
+            changed = True
+        if self.protect_all() or changed:
             self.save()                     # get plain-text secrets off the disk straight away
         return self
 
@@ -1730,22 +1980,81 @@ class Workspace:
 
 
 # --------------------------------------------------------------------------- misc
-def pretty_body(resp: Response) -> str:
+def pretty_xml(data) -> str:
+    """Indent XML (str or bytes) two spaces per level. Whitespace-only text between tags is dropped first,
+    so already-indented XML (like Coupa's) doesn't come out with blank lines or doubled indentation."""
+    doc = minidom.parseString(data.encode() if isinstance(data, str) else data)
+
+    def strip(node):
+        for ch in list(node.childNodes):
+            if ch.nodeType == ch.TEXT_NODE and not ch.data.strip():
+                node.removeChild(ch)
+            elif ch.hasChildNodes():
+                strip(ch)
+    strip(doc)
+    out = doc.toprettyxml(indent="  ")
+    return "\n".join(line for line in out.splitlines() if line.strip())
+
+
+def pretty_body_kind(resp: Response):
+    """(text, kind): the beautified body and "json"/"xml", or the raw text and None if it isn't either."""
     text = resp.text
     ct = resp.content_type.lower()
     s = text.lstrip()
-    if "json" in ct or s[:1] in "[{":
+    if "json" in ct or s[:1] in ("[", "{"):
         try:
-            return json.dumps(json.loads(text), indent=2, ensure_ascii=False)
+            return json.dumps(json.loads(text), indent=2, ensure_ascii=False), "json"
         except ValueError:
             pass
-    if "xml" in ct or s.startswith("<?xml"):
+    if "xml" in ct or s.startswith("<"):
         try:
-            out = minidom.parseString(resp.body).toprettyxml(indent="  ")
-            return "\n".join(line for line in out.splitlines() if line.strip())
+            return pretty_xml(resp.body), "xml"
         except Exception:
             pass
-    return text
+    return text, None
+
+
+def pretty_body(resp: Response) -> str:
+    return pretty_body_kind(resp)[0]
+
+
+def _plural(n, word):
+    return f"{n} {word}" if n == 1 else f"{n} {word}s"
+
+
+def fold_regions(text: str, kind: str):
+    """Collapsible blocks in text from pretty_body_kind (2-space indent).
+
+    Returns [(open_line, close_line, summary, depth)] sorted by open_line; lines are 0-based. The summary
+    is what to show after the opening line when the block is collapsed, e.g. "… 3 items ],".
+    """
+    if kind not in ("json", "xml"):
+        return []
+    out, stack = [], []          # stack entries: [open_line, indent, children]
+    for i, line in enumerate(text.split("\n")):
+        st = line.strip()
+        ind = len(line) - len(line.lstrip(" "))
+        if kind == "json":
+            closes = st[:1] in ("}", "]")
+            opens = st.endswith(("{", "["))
+        else:
+            closes = st.startswith("</")
+            opens = (st.startswith("<") and not st.startswith(("</", "<?", "<!")) and not st.endswith("/>")
+                     and "</" not in st)
+        if closes and stack and stack[-1][1] == ind:
+            o, _, n, ch = stack.pop()
+            if kind == "json":
+                label = _plural(n, "item") if ch == "[" else _plural(n, "key")
+            else:
+                label = _plural(n, "child").replace("childs", "children")
+            out.append((o, i, f"… {label} {st}", len(stack)))
+            continue
+        if stack and ind == stack[-1][1] + 2:
+            stack[-1][2] += 1
+        if opens:
+            stack.append([i, ind, 0, st[-1:]])
+    out.sort()
+    return out
 
 
 def human_size(n: int) -> str:

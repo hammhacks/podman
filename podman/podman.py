@@ -4,11 +4,61 @@
     python podman.py                       open the app
     python podman.py run <collection> ...  run a collection headless (see: python podman.py run -h)
     python podman.py import <file> ...     import Postman/.postman files into your workspace
+    python podman.py shortcut [--desktop] [--start-menu]
+                                           make a "Podman" shortcut with the Podman icon in this folder
+                                           (and on the desktop / in the Start menu); double-click it to open
 """
 import os
+import subprocess
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+
+def _pythonw():
+    """pythonw.exe next to the running Python (opens the app with no console window)."""
+    d = os.path.dirname(sys.executable)
+    for name in ("pythonw.exe", "pyw.exe"):
+        p = os.path.join(d, name)
+        if os.path.exists(p):
+            return p
+    return sys.executable
+
+
+def make_shortcuts(argv):
+    if not sys.platform.startswith("win"):
+        print("Shortcuts are only made on Windows.")
+        return 1
+    folders = [HERE]
+    if "--desktop" in argv:
+        folders.append(os.path.join(os.path.expanduser("~"), "Desktop"))
+    if "--start-menu" in argv:
+        folders.append(os.path.join(os.environ.get("APPDATA", ""), "Microsoft", "Windows", "Start Menu", "Programs"))
+    ico = os.path.join(HERE, "assets", "podman.ico")
+    if not os.path.exists(ico):
+        import pm_logo
+        pm_logo.write_assets()
+    made = []
+    for folder in folders:
+        lnk = os.path.join(folder, "Podman.lnk")
+        # values go in as environment variables, so paths with spaces or quotes need no escaping
+        env = dict(os.environ, PM_LNK=lnk, PM_TARGET=_pythonw(), PM_ARGS=f'"{os.path.join(HERE, "podman.pyw")}"',
+                   PM_DIR=HERE, PM_ICO=ico)
+        ps = ("$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:PM_LNK); "
+              "$s.TargetPath = $env:PM_TARGET; $s.Arguments = $env:PM_ARGS; $s.WorkingDirectory = $env:PM_DIR; "
+              "$s.IconLocation = $env:PM_ICO + ',0'; $s.Description = 'Podman API client'; $s.Save()")
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], env=env,
+                           capture_output=True, text=True)
+        if r.returncode != 0 or not os.path.exists(lnk):
+            print(f"Could not create {lnk}: {r.stderr.strip()}")
+            return 1
+        made.append(lnk)
+    for p in made:
+        print("Created", p)
+    print("Double-click Podman to open the app. To pin it, right-click the shortcut > Pin to Start, "
+          "or open Podman and right-click its taskbar icon > Pin to taskbar.")
+    return 0
 
 
 def main(argv=None):
@@ -28,6 +78,8 @@ def main(argv=None):
                 print("warning:", w)
         ws.save()
         return 0
+    if argv and argv[0] in ("shortcut", "shortcuts"):
+        return make_shortcuts(argv[1:])
     if argv and argv[0] in ("-h", "--help", "help"):
         print(__doc__)
         return 0
