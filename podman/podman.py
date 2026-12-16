@@ -30,15 +30,25 @@ def _pythonw():
     return sys.executable
 
 
+def _windows_folder(csidl, fallback):
+    """Where Windows really keeps a user folder: OneDrive or company policy may have moved it."""
+    import ctypes
+    buf = ctypes.create_unicode_buffer(260)
+    if ctypes.windll.shell32.SHGetFolderPathW(None, csidl, None, 0, buf) == 0 and buf.value:
+        return buf.value
+    return fallback
+
+
 def make_shortcuts(argv):
     if not sys.platform.startswith("win"):
         print("Shortcuts are only made on Windows.")
         return 1
     folders = [HERE]
     if "--desktop" in argv:
-        folders.append(os.path.join(os.path.expanduser("~"), "Desktop"))
+        folders.append(_windows_folder(0x10, os.path.join(os.path.expanduser("~"), "Desktop")))
     if "--start-menu" in argv:
-        folders.append(os.path.join(os.environ.get("APPDATA", ""), "Microsoft", "Windows", "Start Menu", "Programs"))
+        folders.append(_windows_folder(0x02, os.path.join(os.environ.get("APPDATA", ""), "Microsoft", "Windows",
+                                                          "Start Menu", "Programs")))
     ico = os.path.join(HERE, "assets", "podman.ico")
     if not os.path.exists(ico):
         import pm_logo
