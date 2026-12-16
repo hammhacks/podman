@@ -183,7 +183,113 @@ dictionary of named colors (`bg`, `surface`, `accent`, `m_GET`, and so on).
 - Options: stop on first failure, and keep or discard the variable changes made by scripts.
 - Click any result row to see the full response. Export the run as a JSON or CSV report.
 
-### Headless runner (works like Newman)
+## Orchestrator (drag-and-drop flows)
+
+Press **⇢ Orchestrator** to build flows: saved requests chained together without writing code.
+
+1. Drag a request from the left onto the canvas. Double-click adds it after the selected step.
+2. Drag from a circle on a step's right edge to the next step. Each circle has one arrow.
+3. Click a step to set it up, choose the environment, and press **Run flow**. Click a line in the results to see
+   that response.
+
+| Step | What it does | Ways out |
+|---|---|---|
+| Request | Sends a saved request. *Values to send* fills its `{{variables}}` and `:path` variables; *Save from the response* keeps fields for later steps. | `ok`, `fail` |
+| If / else | Compares two values | `yes`, `no` |
+| For each | Repeats steps for every record in the last response, a list in a variable, or a CSV/JSON file | `each`, `done` |
+| Set variables | `name = value` lines; `name += 50` adds to a number | |
+| Wait | Pauses for some seconds | |
+
+**Passing data.** Save a field with `invoice_id = [0].id` (or use **Pick fields…** after one run), then use
+`{{invoice_id}}` later. Inside *For each*, use `{{item.id}}`, `{{item.supplier.name}}` and `{{item_number}}`.
+`{{last_status}}` and `{{last_count}}` describe the last response.
+
+**Example: update every approved invoice.** *List Invoices* → *For each* → `each` → *If* `{{item.status}}` equals
+`approved` → `yes` → *Update Invoice* with `invoice_id = {{item.id}}`.
+
+**When something goes wrong**
+- An error, a 4xx/5xx response or a failed test goes out of `fail`. With nothing connected there, the flow stops.
+  *For each* can instead continue with the next record; the flow then still reports the failures.
+- A request isn't sent if a value for its URL, values or body is missing, or if an empty value would change which
+  record the URL points at.
+- Text from responses is always treated as data: quotes, `&` or `{{...}}` in a supplier name can't change the
+  request or reveal a credential.
+- Flows run for real, including updates to Production, as soon as you press **Run flow**. **Stop** finishes the
+  current request first. Nothing is rolled back.
+- `pm.setNextRequest()` in a request's script is ignored here; draw an arrow instead.
+
+Flows are saved as you edit, in `%USERPROFILE%\.podman\flows.json`. **More > Export flow** makes a file to share.
+It holds no credentials (unless you typed one into a step), and it works for anyone who has the same collection.
+
+Run a flow without the app, or save it as a job:
+
+```
+python podman.py flow "Update approved" -e "Coupa - Sandbox" --xlsx result.xlsx
+python podman.py job save nightly flow "Update approved" -e "Coupa - Sandbox"
+```
+
+## Command line
+
+Everything below uses the collections, environments and encrypted credentials already saved in the app.
+With this folder on your PATH you can type `podman` instead of `python podman.py`.
+
+**Commands send exactly what the request says, including POST, PUT and DELETE to Production, without asking
+for confirmation.**
+
+### See what's there
+
+```
+python podman.py list                  collections, folders, environments and saved jobs
+python podman.py list --requests       every request too
+python podman.py list "purchase order" find requests by name, folder, method or URL
+```
+
+### Send one request
+
+```
+python podman.py send "List Invoices" -e "Coupa - Sandbox"
+python podman.py send "Get Invoice" -e "Coupa - Sandbox" --var invoice_id=1234
+python podman.py send "List Invoices" -e "Coupa - Sandbox" --param status=approved --xlsx invoices.xlsx
+```
+
+- Upper and lower case don't matter in names. `-e` is required, so you always choose which Coupa you are calling.
+- If several requests share the name, nothing is sent and you get a numbered list. Use more of the path
+  (`"Invoices/List Invoices"`), `--folder`, `-c` collection, or `--pick 2`.
+- `--var` sets a `{{variable}}` or `:path` variable, `--param` sets a query parameter, and `--body-file` replaces
+  the body. These apply to that one send; the saved request doesn't change.
+- The response body is printed. `--out file` saves it exactly as received.
+
+### Save a job
+
+Put `job save <name>` in front of any `send` or `run` command:
+
+```
+python podman.py job save open-invoices send "List Invoices" -e "Coupa - Sandbox" --xlsx invoices.xlsx
+python podman.py job open-invoices
+python podman.py job open-invoices --xlsx other.xlsx      change an option for one run
+python podman.py job list
+python podman.py job delete open-invoices
+```
+
+Use `job save <name> --replace ...` to change a job. Jobs are saved in `%USERPROFILE%\.podman\jobs.json` with
+full file paths, so they work from any folder and from Task Scheduler (run the task as your own Windows user,
+because only you can decrypt your credentials). Jobs are plain text, so names like `client_secret` are refused.
+
+### Export to CSV or Excel
+
+`send` and `run` both take `--csv file.csv` and `--xlsx file.xlsx`. JSON and XML both work.
+
+- Each record is a row, and nested fields become columns such as `supplier.name`.
+- Nested lists stay in one cell as JSON. Add `--expand invoice-lines` to get one row per line instead, with the
+  invoice's columns repeated (so don't add up invoice totals in that layout).
+- Excel files get a sheet per request plus a **Run summary** sheet with every status and error. Amount, total,
+  price and quantity columns are numbers; ids and codes stay text, so leading zeros are kept.
+- A CSV holds everything in one table, with a `request` column when the rows come from different requests.
+- If an output file is open in Excel, Podman says so before sending anything.
+
+`--report file.json` still holds every full response. If the run includes a token request, that includes the token.
+
+### Run a collection or folder (works like Newman)
 
 ```
 python podman.py run "Coupa Core API" -e "Coupa - Sandbox" --folder Invoices --report run.json
@@ -196,8 +302,9 @@ environment value for that iteration. (The Coupa *Invoices* folder includes *Mar
 which really updates Coupa, so leave it out of data runs unless you mean to update records.)
 
 Options: `-n` iterations, `-d` data file, `--folder` (can repeat), `--delay-request` ms, `--bail`,
-`-k` (skip SSL verification), `--timeout`, `--report`, `--export-environment`, `--save`.
-The exit code is 0 only when every request and test passed, so you can use it in scheduled jobs.
+`-k` (skip SSL verification), `--timeout`, `--report`, `--csv`, `--xlsx`, `--expand`, `--export-environment`, `--save`.
+The exit code is 0 only when every request and test passed, so you can use it in scheduled jobs. A 4xx or 5xx
+response counts as a failure unless the request has tests of its own, and `--bail` stops there.
 
 ## Where your data lives
 

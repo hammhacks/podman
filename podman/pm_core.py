@@ -35,6 +35,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from xml.dom import minidom
+from xml.sax.saxutils import escape as xml_escape
 
 APP_NAME = "Podman"
 APP_VERSION = "1.0.0"
@@ -85,7 +86,7 @@ def to_str(v) -> str:
         return "true" if v else "false"
     if isinstance(v, (dict, list)):
         return json.dumps(v)
-    return str(v)
+    return v if isinstance(v, str) else str(v)      # keeps Literal values marked as such
 
 
 def kv_dict(entries) -> dict:
@@ -444,21 +445,52 @@ def dynamic_var(name: str):
     return None
 
 
-def resolve(text, scope: dict, _depth: int = 0):
+class Literal(str):
+    """A variable value that came from data (a flow's response or file), not from the user's own setup.
+    resolve() never expands {{...}} inside it, and escapes it for the place it goes into."""
+
+
+class LiteralJson(Literal):
+    """A Literal that is already JSON text (a whole object or list)."""
+
+
+_HIDDEN_BRACE = "\ue000"         # stands in for "{" inside a Literal until resolving is finished
+
+
+def _place(k, v, fmt, before):
+    if fmt == "url" and before:         # not when the variable is the start of the URL ({{URL}}, a next-page link)
+        if "?" not in before and v.strip() in ("", ".", ".."):
+            raise ValueError(f"{{{{{k}}}}} is empty, and the URL needs it to point at the right record")
+        v = urllib.parse.quote(v, safe="")
+    elif fmt == "json" and not isinstance(v, LiteralJson):
+        v = json.dumps(str(v), ensure_ascii=False)[1:-1]
+    elif fmt == "xml":
+        v = xml_escape(v, {'"': "&quot;"})
+    return v.replace("{", _HIDDEN_BRACE)
+
+
+def resolve(text, scope: dict, _depth: int = 0, fmt: str = None):
+    """Fill in {{variables}}. fmt (url, json or xml) says how to escape Literal values."""
     if not isinstance(text, str) or "{{" not in text:
         return text
+    strict = getattr(scope, "strict", False)
 
     def rep(m):
         k = m.group(1)
         if k.startswith("$"):
             v = dynamic_var(k)
             return m.group(0) if v is None else v
-        return scope[k] if k in scope else m.group(0)
+        if k not in scope:
+            if strict:
+                raise ValueError(f"{{{{{k}}}}} has no value")
+            return m.group(0)
+        v = scope[k]
+        return _place(k, v, fmt, text[:m.start()]) if isinstance(v, Literal) else v
 
     out = VAR_RE.sub(rep, text)
     if out != text and "{{" in out and _depth < 8:
-        return resolve(out, scope, _depth + 1)
-    return out
+        out = resolve(out, scope, _depth + 1, fmt)
+    return out if _depth else out.replace(_HIDDEN_BRACE, "{")
 
 
 def unresolved(text) -> list:
@@ -711,6 +743,7 @@ def sanitize_values(values) -> list:
 class SecretScope(dict):
     """Variable scope holding real secret values. Records which secrets get resolved so they can
     be checked against their allowed hosts before anything is sent."""
+    strict = False                        # True: resolve() raises on a variable without a value
 
     def __init__(self, data, secrets):
         super().__init__(data)
@@ -1121,10 +1154,13 @@ def build_body(body, scope):
         return None, None, ""
     mode = body["mode"]
     if mode == "raw":
-        text = resolve(body.get("raw") or "", scope)
+        raw = body.get("raw") or ""
+        lang = (((body.get("options") or {}).get("raw") or {}).get("language")) or "text"
+        start = raw.lstrip()[:1]
+        fmt = lang if lang in ("json", "xml") else "json" if start in ("{", "[") else "xml" if start == "<" else None
+        text = resolve(raw, scope, fmt=fmt)
         if text == "":
             return None, None, ""
-        lang = (((body.get("options") or {}).get("raw") or {}).get("language")) or "text"
         return text.encode("utf-8"), RAW_CONTENT_TYPES.get(lang, "text/plain"), text
     if mode == "urlencoded":
         pairs = [(resolve(to_str(e.get("key")), scope), resolve(to_str(e.get("value")), scope))
@@ -1162,7 +1198,7 @@ def build_body(body, scope):
             return fh.read(), mimetypes.guess_type(src)[0] or "application/octet-stream", f"<file {src}>"
     if mode == "graphql":
         g = body.get("graphql") or {}
-        variables = resolve(g.get("variables") or "", scope)
+        variables = resolve(g.get("variables") or "", scope, fmt="json")
         try:
             variables = json.loads(variables) if variables.strip() else {}
         except ValueError:
@@ -1397,7 +1433,7 @@ def prepare_request(item, parents, ctx: RunContext) -> dict:
     if empty_pv:
         raise ValueError("Path variable(s) without a value: " + ", ".join(":" + n for n in empty_pv)
                          + "  (fill them in under Params > Path Variables)")
-    url = resolve(url, scope).strip()
+    url = resolve(url, scope, fmt="url").strip()
     missing = unresolved(url)
     if missing:
         raise ValueError("Unresolved variable(s) in URL: " + ", ".join(missing)
@@ -1419,7 +1455,9 @@ def prepare_request(item, parents, ctx: RunContext) -> dict:
         headers.append((k, val))
         ctx.log(f"[js] Added header {k}: {val}  (from the {where} Postman script)")
     headers.extend(ctx.extra_headers)
+    scope.strict = bool(ctx.settings.get("_strict_body"))       # flows never send a body with gaps in it
     data, ctype, body_text = build_body(r.get("body"), scope)
+    scope.strict = False
     hl = HeaderList(headers)
     if ctype and not hl.has("Content-Type"):
         headers.append(("Content-Type", ctype))

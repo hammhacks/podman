@@ -2,7 +2,11 @@
 """Podman - a Postman-style API client in pure Python (built for the Coupa API).
 
     python podman.py                       open the app
+    python podman.py list [text]           show collections, folders, environments and jobs, or find requests
+    python podman.py send <request> ...    send one saved request (see: python podman.py send -h)
     python podman.py run <collection> ...  run a collection headless (see: python podman.py run -h)
+    python podman.py flow <name> ...       run a flow built in the Orchestrator (see: python podman.py flow -h)
+    python podman.py job <name>            run a saved job (see: python podman.py job -h)
     python podman.py import <file> ...     import Postman/.postman files into your workspace
     python podman.py shortcut [--desktop] [--start-menu]
                                            make a "Podman" shortcut with the Podman icon in this folder
@@ -66,6 +70,10 @@ def main(argv=None):
     if argv and argv[0] in ("run", "runner"):
         from pm_cli import cli_run
         return cli_run(argv[1:])
+    if argv and argv[0] in ("list", "send", "flow", "job"):
+        import pm_cli
+        return {"list": pm_cli.cli_list, "send": pm_cli.cli_send, "flow": pm_cli.cli_flow,
+                "job": pm_cli.cli_job}[argv[0]](argv[1:])
     if argv and argv[0] == "import":
         import pm_core as core
         ws = core.Workspace().load()
@@ -83,6 +91,9 @@ def main(argv=None):
     if argv and argv[0] in ("-h", "--help", "help"):
         print(__doc__)
         return 0
+    if argv:
+        print(f"Unknown command '{argv[0]}'.\n\n{__doc__}", file=sys.stderr)
+        return 2
     from pm_gui import launch
     launch()
     return 0

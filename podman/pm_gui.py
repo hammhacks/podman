@@ -2060,6 +2060,9 @@ class App:
         r = tk.Menu(m, tearoff=0)
         r.add_command(label="Open Runner…", accelerator="Ctrl+R", command=lambda: self.open_runner())
         m.add_cascade(label="Runner", menu=r)
+        fl = tk.Menu(m, tearoff=0)
+        fl.add_command(label="Open Orchestrator…", command=self.open_flows)
+        m.add_cascade(label="Orchestrator", menu=fl)
         st = tk.Menu(m, tearoff=0)
         self.verify_var = tk.BooleanVar(value=self.ws.settings.get("verify_ssl", True))
         st.add_checkbutton(label="Verify SSL certificates", variable=self.verify_var, command=self._settings_changed)
@@ -2095,8 +2098,9 @@ class App:
         ttk.Button(tb, text="Import", command=self.import_files).pack(side="left", padx=2)
         ttk.Button(tb, text="Export", command=lambda: self.export_collection(None, False)).pack(side="left", padx=2)
         ttk.Button(tb, text="▶ Runner", command=lambda: self.open_runner()).pack(side="left", padx=2)
+        ttk.Button(tb, text="⇢ Orchestrator", command=self.open_flows).pack(side="left", padx=2)
         ttk.Button(tb, text="⚙", width=3, command=self.open_env_manager).pack(side="right")
-        self.env_cb = ttk.Combobox(tb, state="readonly", width=32)
+        self.env_cb = ttk.Combobox(tb, state="readonly", width=26)
         self.env_cb.pack(side="right", padx=4)
         self.env_cb.bind("<<ComboboxSelected>>", self._env_selected)
         ttk.Label(tb, text="Environment").pack(side="right")
@@ -2826,7 +2830,33 @@ class App:
             coll = self._selected_collection()
         RunnerWindow(self, coll, folder)
 
+    def flow_window(self):
+        return next((w for w in self.root.winfo_children() if type(w).__name__ == "FlowWindow"), None)
+
+    def open_flows(self):
+        """Open the Orchestrator, or bring it to the front."""
+        import pm_flow_gui
+        self.commit_editor()
+        win = self.flow_window()
+        if win is None:
+            try:
+                pm_flow_gui.FlowWindow(self)
+            except ValueError as e:             # flows.json is damaged: say so and leave it alone
+                win = self.flow_window()
+                if win is not None:
+                    win.destroy()
+                messagebox.showerror("Orchestrator", str(e))
+            return
+        win.deiconify()
+        win.lift()
+        win.focus_set()
+
     def on_close(self):
+        win = self.flow_window()
+        if win is not None:
+            win.close()
+            if win.winfo_exists():              # a flow is running and the user chose to keep it
+                return
         try:
             self.commit_editor()
             self.ws.save()
