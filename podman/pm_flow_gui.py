@@ -13,7 +13,7 @@ import pm_core as core
 import pm_export
 import pm_flow as flow
 from pm_gui import ResponseView, _safe_name, get_text, make_text, set_text
-from pm_theme import P, method_color, themed
+from pm_theme import P, fit_window, method_color, themed
 
 NODE_W, NODE_H, PORT_R = 190, 58, 7            # canvas units at 100 % zoom
 BLOCKS = (("condition", "◆  If / else"), ("foreach", "↻  For each"), ("set", "=  Set variables"), ("delay", "◷  Wait"))
@@ -34,7 +34,7 @@ class FieldPicker(tk.Toplevel):
     def __init__(self, master, data, on_pick):
         super().__init__(master)
         self.title("Pick fields from the last response")
-        self.geometry("560x520")
+        fit_window(self, 560, 520)
         self.transient(master)
         self.on_pick = on_pick
         ttk.Label(self, text="Double-click a field to save it as a variable.", padding=8).pack(anchor="w")
@@ -99,10 +99,7 @@ class FlowWindow(tk.Toplevel):
         self.sel = None                        # ("node", id) or ("edge", (from id, port))
         self.zoom = 0.85
         self.px = self.winfo_fpixels("1i") / 96
-        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        w, h = min(int(1440 * self.px), int(sw * .95)), min(int(900 * self.px), int(sh * .86))
-        self.geometry(f"{w}x{h}+{(sw - w) // 2}+{int(sh * .03)}")
-        self.minsize(min(1000, w), min(600, h))
+        fit_window(self, 1440, 900, 900, 560)
         self.status = {}                       # node id -> (running|ok|fail, text)
         self.problems = {}
         self.responses = {}                    # node id -> last Response, for the field picker
@@ -677,7 +674,7 @@ class FlowWindow(tk.Toplevel):
 
     def _lines(self, n, key, label, height):
         ttk.Label(self.props, text=label).pack(anchor="w", pady=(6, 0))
-        f, t = make_text(self.props, height=height)
+        f, t = make_text(self.props, height=height, wrap="char")
         f.pack(fill="x")
         set_text(t, n[key])
         t.bind("<KeyRelease>", lambda e: self._set(n, key, get_text(t)))
@@ -703,7 +700,6 @@ class FlowWindow(tk.Toplevel):
             ttk.Label(self.props, text=str(e), style="Warn.TLabel", wraplength=self._wrap).pack(anchor="w", pady=6)
             return
         self._note(f"{n['ref']['method']}  {core.url_raw(item['request'].get('url'))}")
-        ttk.Button(self.props, text="Open request", command=lambda: self._open_request(n)).pack(anchor="w")
         t = self._lines(n, "inputs", "Values to send (name = value)", 3)
         names = flow.request_variables(item)
         if names:
@@ -728,7 +724,10 @@ class FlowWindow(tk.Toplevel):
                 FieldPicker(self, pm_export.parse(resp), picked)
             except ValueError as e:
                 messagebox.showinfo("Pick fields", f"Can't pick fields: {e}.", parent=self)
-        ttk.Button(self.props, text="Pick fields…", command=pick).pack(anchor="w", pady=(4, 0))
+        row = ttk.Frame(self.props)
+        row.pack(fill="x", pady=(4, 0))
+        ttk.Button(row, text="Pick fields…", command=pick).pack(side="left")
+        ttk.Button(row, text="Open request", command=lambda: self._open_request(n)).pack(side="left", padx=4)
         self._note("Example: invoice_id = [0].id\nLater steps can use it as {{invoice_id}}.")
 
     def _props_condition(self, n):

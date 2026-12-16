@@ -15,7 +15,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 import pm_core as core
 import pm_logo
 import pm_theme as theme
-from pm_theme import MONO, UI, P, method_color, themed
+from pm_theme import MONO, UI, P, dp, fit_window, method_color, themed, wrap_to_width
 
 POSTMAN_TYPES = [("Postman / Podman files", "*.json *.postman *.postman_collection *.postman_environment"),
                  ("All files", "*.*")]
@@ -78,7 +78,7 @@ class SecretDialog(tk.Toplevel):
         f.columnconfigure(1, weight=1)
         ttk.Label(f, text=f"🔒  {key or '(new variable)'}", style="Heading2.TLabel").grid(
             row=0, column=0, columnspan=2, sticky="w")
-        ttk.Label(f, wraplength=470, style="Muted.TLabel", justify="left",
+        ttk.Label(f, wraplength=dp(self, 470), style="Muted.TLabel", justify="left",
                   text="The value is encrypted with your Windows account (DPAPI). Once saved it can't be "
                        "viewed, copied or exported, scripts can't read it, and Podman only sends it to the "
                        "hosts listed below. To change the hosts, enter the value again.").grid(
@@ -147,7 +147,7 @@ class KVEditor(ttk.Frame):
         for c in columns:
             label, w = self.COLS[c]
             self.tree.heading(c, text=label)
-            self.tree.column(c, width=w, minwidth=30, stretch=c in ("key", "value", "description"),
+            self.tree.column(c, width=dp(self, w), minwidth=dp(self, 30), stretch=c in ("key", "value", "description"),
                              anchor="center" if c in ("on", "type", "ftype") else "w")
         sb = ttk.Scrollbar(f, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
@@ -283,7 +283,7 @@ class KVEditor(ttk.Frame):
         self._commit_edit()
         win = tk.Toplevel(self)
         win.title("Bulk edit  -  one 'key: value' per line, prefix // to disable")
-        win.geometry("640x380")
+        fit_window(win, 640, 380)
         win.transient(self.winfo_toplevel())
         fr, txt = make_text(win, wrap="none")
         fr.pack(fill="both", expand=True, padx=8, pady=8)
@@ -502,7 +502,7 @@ class AuthPanel(ttk.Frame):
         self.show_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(top, text="Show secrets", variable=self.show_var,
                         command=lambda: self._build()).pack(side="right")
-        self.note = ttk.Label(self, style="Muted.TLabel", wraplength=640, justify="left")
+        self.note = ttk.Label(self, style="Muted.TLabel", wraplength=dp(self, 640), justify="left")
         self.note.pack(fill="x", pady=(0, 4))
         self.body = ttk.Frame(self)
         self.body.pack(fill="both", expand=True)
@@ -638,7 +638,7 @@ class ResponseView(ttk.Frame):
         ttk.Button(bar, text="Save Body…", command=self.save_body).pack(side="right")
         ttk.Button(bar, text="Copy Body", command=self.copy_body).pack(side="right", padx=4)
         self.find_var = tk.StringVar()
-        fe = ttk.Entry(bar, textvariable=self.find_var, width=22)
+        fe = ttk.Entry(bar, textvariable=self.find_var, width=15)
         fe.pack(side="right", padx=4)
         fe.bind("<Return>", lambda e: self.find_next())
         ttk.Label(bar, text="Find").pack(side="right")
@@ -667,14 +667,14 @@ class ResponseView(ttk.Frame):
         self.hdr_tree = ttk.Treeview(hf, columns=("k", "v"), show="headings")
         self.hdr_tree.heading("k", text="Header")
         self.hdr_tree.heading("v", text="Value")
-        self.hdr_tree.column("k", width=220, stretch=False)
+        self.hdr_tree.column("k", width=dp(self, 220), stretch=False)
         self.hdr_tree.pack(fill="both", expand=True)
         self.nb.add(hf, text="Headers")
         tf = ttk.Frame(self.nb)
         self.test_tree = ttk.Treeview(tf, columns=("r", "n", "m"), show="headings")
         for c, t, w in (("r", "Result", 70), ("n", "Test", 320), ("m", "Message", 400)):
             self.test_tree.heading(c, text=t)
-            self.test_tree.column(c, width=w, stretch=c != "r")
+            self.test_tree.column(c, width=dp(self, w), stretch=c != "r")
         self.test_tree.pack(fill="both", expand=True)
         self.nb.add(tf, text="Tests")
         f, self.req_txt = make_text(self.nb, readonly=True)
@@ -1241,7 +1241,7 @@ class EnvironmentManager(tk.Toplevel):
         super().__init__(app.root)
         self.app = app
         self.title("Manage Environments")
-        self.geometry("980x520")
+        fit_window(self, 1040, 560)
         self.transient(app.root)
         self.current = None            # env dict or "globals"
         pw = ttk.PanedWindow(self, orient="horizontal")
@@ -1268,11 +1268,12 @@ class EnvironmentManager(tk.Toplevel):
         right = ttk.Frame(pw)
         self.head = ttk.Label(right, text="", style="Heading2.TLabel")
         self.head.pack(fill="x")
-        ttk.Label(right, style="Subtle.TLabel", wraplength=640, justify="left",
+        note = ttk.Label(right, style="Subtle.TLabel", wraplength=dp(self, 640), justify="left",
                   text="Click ☑ to enable/disable. Click Type to make a value 'secret': it is encrypted with your "
                        "Windows account, can't be viewed or exported, and is only sent to its allowed hosts. "
-                       "client_id / client_secret / password / api_key variables are always protected."
-                  ).pack(fill="x", pady=(0, 4))
+                       "client_id / client_secret / password / api_key variables are always protected.")
+        note.pack(fill="x", pady=(0, 4))
+        wrap_to_width(note)
         self.kv = KVEditor(right, columns=("on", "key", "value", "type"), style="enabled",
                            on_change=self._changed, height=16, secret_handler=self._edit_secret)
         self.kv.pack(fill="both", expand=True)
@@ -1424,7 +1425,7 @@ class NodeSettingsDialog(tk.Toplevel):
         self.app, self.node, self.is_collection = app, node, is_collection
         name = node["info"]["name"] if is_collection else node.get("name")
         self.title(f"{'Collection' if is_collection else 'Folder'} settings - {name}")
-        self.geometry("860x560")
+        fit_window(self, 860, 560)
         self.transient(app.root)
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True, padx=8, pady=8)
@@ -1482,8 +1483,7 @@ class RunnerWindow(tk.Toplevel):
         super().__init__(app.root)
         self.app = app
         self.title("Podman Runner")
-        self.geometry("1280x820")
-        self.minsize(1000, 640)
+        fit_window(self, 1280, 820, 900, 560)
         self.q = queue.Queue()
         self.runner = None
         self.results = []
@@ -1509,7 +1509,7 @@ class RunnerWindow(tk.Toplevel):
         self.seq = ttk.Treeview(sf, columns=("on", "m", "n"), show="headings", height=6)
         for c, t, w in (("on", "", 30), ("m", "Method", 60), ("n", "Request", 240)):
             self.seq.heading(c, text=t)
-            self.seq.column(c, width=w, stretch=c == "n", anchor="center" if c != "n" else "w")
+            self.seq.column(c, width=dp(self, w), stretch=c == "n", anchor="center" if c != "n" else "w")
         sb = ttk.Scrollbar(sf, orient="vertical", command=self.seq.yview)
         self.seq.configure(yscrollcommand=sb.set)
         self.seq.pack(side="left", fill="both", expand=True)
@@ -1542,7 +1542,7 @@ class RunnerWindow(tk.Toplevel):
         ttk.Button(df, text="Select…", command=self._pick_data).pack(side="left")
         ttk.Button(df, text="Clear", command=self._clear_data).pack(side="left", padx=2)
         self.data_lbl = ttk.Label(opts, text="No data file (CSV or JSON rows -> {{column}} variables)",
-                                  style="Subtle.TLabel", wraplength=330)
+                                  style="Subtle.TLabel", wraplength=dp(self, 330))
         self.data_lbl.grid(row=6, column=0, columnspan=2, sticky="w", pady=(2, 0))
         self.persist_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(opts, text="Keep variable values set by scripts", variable=self.persist_var).grid(
@@ -1574,7 +1574,7 @@ class RunnerWindow(tk.Toplevel):
         self.res_tree = ttk.Treeview(tf, columns=[c[0] for c in cols], show="headings")
         for c, t, w in cols:
             self.res_tree.heading(c, text=t)
-            self.res_tree.column(c, width=w, stretch=c in ("n", "u"), anchor="w" if c in ("n", "u") else "center")
+            self.res_tree.column(c, width=dp(self, w), stretch=c in ("n", "u"), anchor="w" if c in ("n", "u") else "center")
         themed(lambda: (self.res_tree.tag_configure("pass", foreground=P["ok"]),
                         self.res_tree.tag_configure("fail", foreground=P["err"]),
                         self.res_tree.tag_configure("skip", foreground=P["fg_subtle"])))
@@ -1987,8 +1987,7 @@ class App:
         want = 26 * root.winfo_fpixels("1i") / 96          # ~26 px at 100% display scaling
         self._logo_img = _logo_image(root, min(pm_logo.ICO_SIZES, key=lambda s: abs(s - want)))
         root.title(f"{core.APP_NAME}")
-        root.geometry("1400x860")
-        root.minsize(900, 560)
+        fit_window(root, 1400, 860, 800, 500)
         self._menu()
         self._layout()
         self.refresh_tree()
@@ -2147,7 +2146,7 @@ class App:
         self.status_lbl = ttk.Label(sb, text="Ready", style="Muted.TLabel")
         self.status_lbl.pack(side="left")
         ttk.Label(sb, text=f"Workspace: {self.ws.path}", style="Faint.TLabel").pack(side="right")
-        self.root.after(100, lambda: main.sashpos(0, 300))
+        self.root.after(100, lambda: main.sashpos(0, dp(self.root, 300)))
 
     def _placeholder(self, entry, var, text):
         def on_focus_in(e):
@@ -2225,7 +2224,7 @@ class App:
     def show_text_window(self, title, text):
         w = tk.Toplevel(self.root)
         w.title(title)
-        w.geometry("820x600")
+        fit_window(w, 820, 600)
         f, t = make_text(w, wrap="none", readonly=True)
         f.pack(fill="both", expand=True, padx=8, pady=8)
         set_text(t, text)

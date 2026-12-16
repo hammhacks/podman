@@ -9,6 +9,7 @@ from __future__ import annotations
 import sys
 import tkinter as tk
 from tkinter import ttk
+from tkinter.font import Font
 
 UI = ("Segoe UI", 9)
 UI_BOLD = ("Segoe UI Semibold", 9)
@@ -57,6 +58,28 @@ CONTRAST = {
 }
 
 NATIVE = dict(LIGHT, bg="#f0f0f0", surface_alt="#e3e3e3", hover="#d0d0d0", border="#c8c8c8")
+
+# ------------------------------------------------------------------------------------------ display scaling
+# Fonts follow Windows' display scale by themselves; sizes given in pixels have to go through dp().
+def dp(widget, n) -> int:
+    """n pixels at 100 % display scale, as pixels on this display."""
+    return round(n * widget.winfo_fpixels("1i") / 96)
+
+
+def fit_window(win, w, h, min_w=0, min_h=0):
+    """Size a window for the display scale, never larger than the screen, and center it."""
+    sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+    max_w, max_h = int(sw * .95), sh - dp(win, 48 + 32 + 24)        # taskbar, title bar, menu
+    w, h = min(dp(win, w), max_w), min(dp(win, h), max_h)
+    win.geometry(f"{w}x{h}+{(sw - w) // 2}+{max(0, (max_h - h) // 2)}")
+    if min_w:
+        win.minsize(min(dp(win, min_w), w), min(dp(win, min_h), h))
+
+
+def wrap_to_width(label):
+    """Let a long label re-wrap as its window is resized."""
+    label.bind("<Configure>", lambda e: label.configure(wraplength=max(50, e.width - 4)))
+
 
 # key -> (menu label, ttk base theme, palette)
 THEMES = {
@@ -143,7 +166,7 @@ def _style_clam(s: ttk.Style):
     s.map("TNotebook.Tab", background=[("selected", sf), ("active", hv)],
           foreground=[("selected", fg)], lightcolor=[("selected", sf)], darkcolor=[("selected", sf)])
     s.configure("Treeview", background=sf, fieldbackground=sf, foreground=fg, bordercolor=bd, lightcolor=sf,
-                darkcolor=sf, rowheight=24)
+                darkcolor=sf)
     s.map("Treeview", background=[("selected", P["select_bg"])], foreground=[("selected", P["select_fg"])])
     s.configure("Treeview.Heading", background=alt, foreground=fg, bordercolor=bd, lightcolor=alt, darkcolor=alt,
                 font=UI_BOLD)
@@ -169,8 +192,9 @@ def _style_clam(s: ttk.Style):
 
 def _style_common(s: ttk.Style):
     s.configure(".", font=UI)
-    s.configure("Treeview", rowheight=24)
-    s.configure("Side.Treeview", rowheight=24)
+    rows = Font(root=s.master, font=UI).metrics("linespace") + dp(s.master, 6)     # follows the display scale
+    s.configure("Treeview", rowheight=rows)
+    s.configure("Side.Treeview", rowheight=rows)
     s.configure("Treeview.Heading", font=UI_BOLD)
     s.configure("TNotebook.Tab", padding=(10, 4))
     s.configure("Muted.TLabel", foreground=P["fg_muted"])
