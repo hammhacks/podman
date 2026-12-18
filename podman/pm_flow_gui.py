@@ -5,6 +5,7 @@ import copy
 import json
 import os
 import queue
+import re
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -37,7 +38,13 @@ class FieldPicker(tk.Toplevel):
         fit_window(self, 560, 520)
         self.transient(master)
         self.on_pick = on_pick
-        ttk.Label(self, text="Double-click a field to save it as a variable.", padding=8).pack(anchor="w")
+        top = ttk.Frame(self, padding=8)
+        top.pack(fill="x")
+        ttk.Label(top, text="Double-click a field to save it as a variable.").pack(anchor="w")
+        self.every = tk.BooleanVar(value=False)
+        ttk.Checkbutton(top, variable=self.every,
+                        text="From every record: save a list of this field from all of them, not just this one"
+                        ).pack(anchor="w", pady=(4, 0))
         f = ttk.Frame(self, padding=(8, 0, 8, 8))
         f.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(f, columns=("v",))
@@ -85,7 +92,10 @@ class FieldPicker(tk.Toplevel):
     def _pick(self, e):
         iid = self.tree.identify_row(e.y)
         if iid in self.nodes and "indicator" not in self.tree.identify_element(e.x, e.y):
-            self.on_pick(self.nodes[iid][0])
+            path = self.nodes[iid][0]
+            if self.every.get():
+                path = re.sub(r"\[\d+\]", "[*]", path)
+            self.on_pick(path)
             return "break"
 
 
@@ -109,9 +119,10 @@ class FlowWindow(tk.Toplevel):
         self._save_job = None
         self._typing = False
         self._build()
-        self._fill_palette()
         if not self.flows:
             self.flows.append(flow.new_flow("My flow"))
+        self._first_samples()
+        self._fill_palette()
         self._refresh_names()
         self.show_flow(self.flows[0])
         self.protocol("WM_DELETE_WINDOW", self.close)
@@ -133,7 +144,7 @@ class FlowWindow(tk.Toplevel):
         m = tk.Menu(mb, tearoff=0)
         for label, cmd in (("Rename…", self.rename_flow), ("Duplicate", self.duplicate_flow),
                            ("Delete…", self.delete_flow), (None, None), ("Import flow…", self.import_flow),
-                           ("Export flow…", self.export_flow), (None, None), ("Undo\tCtrl+Z", self.do_undo),
+                           ("Export flow…", self.export_flow), ("Add sample flows", self.add_samples), (None, None), ("Undo\tCtrl+Z", self.do_undo),
                            ("Redo\tCtrl+Y", self.do_redo)):
             m.add_separator() if label is None else m.add_command(label=label, command=cmd)
         mb["menu"] = m
@@ -241,7 +252,23 @@ class FlowWindow(tk.Toplevel):
         self.env_cb.configure(values=["No Environment"] + [e["name"] for e in self.app.ws.environments])
 
     # ================================================================ palette
+    def _request_signature(self):
+        sig = []
+        for c in self.app.ws.collections:
+            sig.append((id(c), c["info"].get("name")))
+            sig += [(id(it), it.get("name"), (it.get("request") or {}).get("method"), tuple(map(id, ps)))
+                    for it, ps in core.flatten(c["item"])]
+        return sig
+
+    def requests_changed(self):
+        """The main window's requests changed (import, rename, delete...): refresh the list if they differ."""
+        if hasattr(self, "palette") and self._request_signature() != getattr(self, "_pal_sig", None):
+            self._fill_palette()
+            if self.flow is not None:
+                self.draw()
+
     def _fill_palette(self):
+        self._pal_sig = self._request_signature()
         t = self.palette
         opened = {t.item(i, "text") for i in t.get_children() if t.item(i, "open")}
         t.delete(*t.get_children())
@@ -709,7 +736,11 @@ class FlowWindow(tk.Toplevel):
         t = self._lines(n, "extract", "Save from the response (name = field)", 3)
 
         def picked(path):
-            name = path.replace("$", "response").split(".")[-1]
+            keys = [k for k in re.split(r"[.\[\]]+", path.replace("$", "response")) if k and not k.isdigit()
+                    and k != "*"] or ["value"]
+            name = keys[-1]
+            if "[*]" in path:                  # a list: "order-lines[*].id" -> order_lines_ids
+                name = (keys[-2] + "_" if len(keys) > 1 and name in ("id", "name", "number") else "") + name + "s"
             name = "".join(c if c.isalnum() else "_" for c in name).strip("_") or "value"
             old = get_text(t).rstrip()
             set_text(t, (old + "\n" if old else "") + f"{name} = {path}")
@@ -728,7 +759,7 @@ class FlowWindow(tk.Toplevel):
         row.pack(fill="x", pady=(4, 0))
         ttk.Button(row, text="Pick fields…", command=pick).pack(side="left")
         ttk.Button(row, text="Open request", command=lambda: self._open_request(n)).pack(side="left", padx=4)
-        self._note("Example: invoice_id = [0].id\nLater steps can use it as {{invoice_id}}.")
+        self._note("One value: invoice_id = [0].id\nA list of all: line_ids = [*].order-lines[*].id")
 
     def _props_condition(self, n):
         self._entry(n, "left", "Value")
@@ -751,7 +782,7 @@ class FlowWindow(tk.Toplevel):
             ttk.Button(self.props, text="Browse…", command=browse).pack(anchor="w", pady=(4, 0))
         elif n["source"] == "variable":
             self._entry(n, "path", "Variable")
-            self._note("Example, for the lines of the current invoice: item.invoice-lines")
+            self._note("Examples: line_ids (a list saved earlier), or item.order-lines for the lines of\nthe current order inside another For each")
         else:
             self._entry(n, "path", "List inside the response (blank for all of it)")
         self._entry(n, "var", "Call each one")
@@ -825,6 +856,45 @@ class FlowWindow(tk.Toplevel):
         self._refresh_names()
         self.show_flow(f)
         self.save()
+
+    def _first_samples(self):
+        """Put the sample flows in the list the first time the Orchestrator opens. Only once: a sample
+        you delete stays deleted (More > Add sample flows brings it back)."""
+        ws = self.app.ws
+        if ws.settings.get("sample_flows_added"):
+            return
+        import pm_samples
+        try:
+            pm_samples.install(ws, self.flows)
+            ws.settings["sample_flows_added"] = True
+            self.app.save_workspace()
+            flow.save_flows(self.flows)
+            self.app.refresh_tree()
+        except Exception as e:             # samples are a convenience: never stop the window opening
+            import sys
+            print(f"Sample flows were not added: {e}", file=sys.stderr)
+
+    def add_samples(self):
+        if self.runner:
+            messagebox.showinfo("Orchestrator", "Stop the running flow first.", parent=self)
+            return
+        import pm_samples
+        self.app.commit_editor()
+        added_coll, new = pm_samples.install(self.app.ws, self.flows)
+        self.app.save_workspace()
+        self.app.refresh_tree()
+        if new:
+            self._refresh_names()
+            self.show_flow(new[0])
+            self.save()
+        names = "\n".join("•  " + f["name"] for f in new)
+        messagebox.showinfo("Sample flows", (f"Added:\n{names}\n\n" if new else
+                            "The sample flows are already here. To get a fresh copy of one, delete it and add "
+                            "the samples again.\n\n") +
+                            f"Their requests are in the '{pm_samples.COLLECTION_NAME}' collection. Choose your "
+                            "Coupa Sandbox environment before you run them.\n\n'Update every PO line' "
+                            "changes data: set the field it writes in 'Update Purchase Order Line' first.",
+                            parent=self)
 
     def new_flow(self):
         name = self._ask_name("Name of the new flow:")

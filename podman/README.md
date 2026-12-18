@@ -204,6 +204,29 @@ Press **⇢ Orchestrator** to build flows: saved requests chained together witho
 `{{invoice_id}}` later. Inside *For each*, use `{{item.id}}`, `{{item.supplier.name}}` and `{{item_number}}`.
 `{{last_status}}` and `{{last_count}}` describe the last response.
 
+**Saving many values at once.** `[*]` means "every entry", so one line can save a whole list:
+
+| Save from the response | Gives |
+|---|---|
+| `po_ids = [*].id` | the ID of every purchase order |
+| `line_ids = [*].order-lines[*].id` | the ID of every line of every PO, in one list |
+| `supplier_ids = [*].supplier.id` | each supplier on the invoices, once (repeats are left out) |
+
+Use a list in a *For each* (choose *A list in a variable* and type `line_ids`), or send it in one call:
+`{{line_ids_joined}}` is `9001,9002,9003` and `{{line_ids_count}}` is `3`. In **Pick fields…**, tick
+*From every record* to save a field from all records instead of one. To keep each PO with its lines, put a
+*For each* over `item.order-lines` inside a *For each* over the POs.
+
+**Sample flows.** The first time you open the Orchestrator, three flows to start from are added to its **Flow**
+list, with the requests they use in a **Podman Samples** collection:
+- *Update every PO line*: gets 50 issued POs, saves every line ID, and updates each line. **It changes data:**
+  first set the field to write in *Update Purchase Order Line* (the body uses `podman-note` as a placeholder).
+- *Get invoices from a CSV*: gets one invoice for each `invoice_id` in `samples\invoice_ids.csv`. Click the
+  *For each* step to choose your own file.
+- *Look up the suppliers of invoices*: gets 50 invoices, then each of their suppliers once.
+
+A sample you delete stays deleted. **More > Add sample flows** puts back any you deleted; it never overwrites your changes.
+
 **Example: update every approved invoice.** *List Invoices* → *For each* → `each` → *If* `{{item.status}}` equals
 `approved` → `yes` → *Update Invoice* with `invoice_id = {{item.id}}`.
 

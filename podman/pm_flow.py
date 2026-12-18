@@ -152,15 +152,19 @@ def request_variables(item) -> list:
 
 
 # ------------------------------------------------------------------ values
-_TOKEN = re.compile(r"\[(-?\d+)\]|([^.\[\]]+)")
+_TOKEN = re.compile(r"\[(-?\d+|\*)\]|([^.\[\]]+)")
 
 
 def lookup(data, path):
     """Value at a path like "[0].supplier.name" or "invoice-lines[0].id". "" or "$" is everything.
-    Raises KeyError if it isn't there."""
+    [*] means every entry: "[*].order-lines[*].id" is one flat list of every line id of every order.
+    Records missing a field are skipped there. Raises KeyError if a path without [*] isn't there."""
     path = (path or "").strip()
     path = path[1:].lstrip(".") if path.startswith("$") else path
-    for idx, name in _TOKEN.findall(path):
+    tokens = _TOKEN.findall(path)
+    if any(idx == "*" for idx, _ in tokens):
+        return _gather(data, tokens)
+    for idx, name in tokens:
         if idx or (isinstance(data, list) and name.isdigit()):
             if not isinstance(data, list) or not -len(data) <= int(idx or name) < len(data):
                 raise KeyError(path)
@@ -170,6 +174,39 @@ def lookup(data, path):
         else:
             raise KeyError(path)
     return data
+
+
+def _gather(data, tokens):
+    """Every value the tokens reach, as one flat list (each [*] opens one more level)."""
+    found = []
+
+    def walk(value, i):
+        while i < len(tokens):
+            idx, name = tokens[i]
+            if idx == "*":
+                if isinstance(value, list):
+                    for v in value:
+                        walk(v, i + 1)
+                elif isinstance(value, dict):          # one record where a list was expected
+                    walk(value, i + 1)
+                return
+            if idx or (isinstance(value, list) and name.isdigit()):
+                n = int(idx or name)
+                if not isinstance(value, list) or not -len(value) <= n < len(value):
+                    return
+                value = value[n]
+            elif isinstance(value, dict) and name in value:
+                value = value[name]
+            else:
+                return
+            i += 1
+        found.append(value)
+
+    walk(data, 0)
+    if all(isinstance(v, (str, int, float, bool)) or v is None for v in found):
+        seen = set()                   # the same supplier on many invoices: keep it once
+        found = [v for v in found if not (v in seen or seen.add(v))]
+    return found
 
 
 def parse_lines(text, add=False) -> list:
@@ -334,6 +371,10 @@ class FlowRunner:
                 out[k] = core.LiteralJson(json.dumps(v, ensure_ascii=False))
                 if isinstance(v, dict):
                     self._flatten(v, k + ".", out)
+                else:       # {{ids_joined}} = 1,2,3 for one call that takes many; {{ids_count}} = 3
+                    out.setdefault(k + "_joined", core.Literal(",".join(
+                        core.to_str(x) for x in v if not isinstance(x, (dict, list)))))
+                    out.setdefault(k + "_count", core.Literal(str(len(v))))
             else:
                 out[k] = core.Literal(core.to_str(v))
         return out
@@ -521,7 +562,15 @@ class FlowRunner:
         try:
             data = lookup(data, path)
         except KeyError:
-            raise ValueError(f"{what} has no '{path}'") from None
+            parent, _, field = path.rpartition(".")
+            try:
+                record = lookup(data, parent) if parent else data
+            except KeyError:
+                record = None
+            if not isinstance(record, dict) or not field or "[" in field:
+                raise ValueError(f"{what} has no '{path}'") from None
+            self._emit("log", f"'{parent or what}' has no '{field}', so there is nothing to repeat for it")
+            return []
         if isinstance(data, dict):
             return [data]
         if data in (None, ""):

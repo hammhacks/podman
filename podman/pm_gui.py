@@ -2307,6 +2307,9 @@ class App:
             if sel_obj is c:
                 self.tree.selection_set(iid)
             add(iid, c["item"], c)
+        win = self.flow_window()
+        if win is not None:
+            win.requests_changed()
 
     def _sel(self):
         s = self.tree.selection()
